@@ -59,7 +59,7 @@ The store:
 - refuses to reset invalid JSON or schema-corrupt state;
 - freezes further mutation if durability after rename cannot be confirmed.
 
-Back up the state file as sensitive data. Stop the gateway before copying or moving it. Do not edit task status, owner, run id, or revision fields by hand. If an unclean exit leaves a lock, confirm that no gateway is running before using `hermes-live tasks unlock --confirm-no-gateway`; locks are never reclaimed by age. In Docker, persist `/var/lib/hermes-live` on a private volume, or gateway restart recovery and the task inbox are lost.
+Back up the state file as sensitive data. Stop the gateway before copying or moving it. Do not edit task status, owner, run id, or revision fields by hand. A lock left by an unclean exit is reclaimed automatically only when its owner is provably gone (same host, and an earlier boot or an exited PID). Any other stale lock needs `hermes-live tasks unlock --confirm-no-gateway` after confirming no gateway is running; locks are never reclaimed by age. In Docker, persist `/var/lib/hermes-live` on a private volume, or gateway restart recovery and the task inbox are lost.
 
 ## Provider Data Boundary
 

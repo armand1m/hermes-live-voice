@@ -225,6 +225,33 @@ The gateway resolves the task record from its own owner inbox — the client nev
 
 Summaries are cached server-side per `taskId:sequence:updatedAt` (bounded; a revised task summarizes again, `cached` reports hits). Unknown task ids answer `404`; upstream LLM failures answer `502 {"status":"narration_failed"}`. The narration prompt forbids inventing facts and keeps commands, paths, and numbers verbatim — treat the markdown as a rendering of the record, not a new source of truth.
 
+### Task inspection
+
+The voice console's task inspector polls a second authenticated route while it is open:
+
+```
+GET /v1/task-trace?taskId=task_0123456789abcdef0123456789abcdef
+Authorization: Bearer <token>
+```
+
+It answers the task's public snapshot with full retained output (`task`), the Hermes run trace (`hermes.entries`), and each herdr agent the task delegated to (`agents`), newest first, with up to 200 lines of that agent's terminal (`output`, or `readError` when the pane could not be read):
+
+```json
+{
+  "task": { "taskId": "task_…", "state": "delegated", "…": "…" },
+  "hermes": { "entries": [
+    { "seq": 3, "at": 1780000002000, "kind": "tool", "title": "terminal", "text": "git status", "state": "ok", "result": "nothing to commit", "durationMs": 1250 },
+    { "seq": 4, "at": 1780000003000, "kind": "text", "text": "The tree is clean.\n\n- …" }
+  ] },
+  "agents": [
+    { "watchId": "watch_…", "host": "exodia", "harness": "herdr", "paneId": "w4:p1", "agentSession": "7f3a9c21d0e4", "status": "watching", "observedState": "working", "objective": "…", "events": [], "output": "…" }
+  ],
+  "at": 1780000004000
+}
+```
+
+Entry kinds are `run` (lifecycle phase), `tool` (with `state` `running`/`ok`/`error` and the result preview), `text` (streamed answer text, coalesced), `commentary`, `reasoning`, and `subagent`. The trace is observe-only: it lives in gateway memory (bounded per task and across tasks, secrets redacted), is lost on restart, and task state never reads it back. Agent terminal reads are shared across polls for 1.5 s. Unknown task ids answer `404`.
+
 ## Task Lifecycle
 
 Lifecycle events have a stable `taskId`, a positive per-task `sequence`, and `occurredAt` in Unix milliseconds. Examples:

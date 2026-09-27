@@ -67,7 +67,9 @@ Voice tasks carry a work mode.
 - write a self-contained brief with acceptance criteria;
 - call `hermes_delegate_work` with the task id as both `task_id` and idempotency key.
 
-The gateway then launches the agent through herdr (labeled workspace, agent start, brief), verifies it, registers a watch linked to the task, and moves the task into the delegated phase. The Hermes run ends within seconds. From then on the gateway monitors the agent and speaks state changes. The user closes the task with `resolve_delegated_task` after checking the work.
+The gateway then launches the agent through herdr (labeled workspace, agent start, brief), verifies it, registers a watch linked to the task, and moves the task into the delegated phase. The Hermes run ends within seconds. From then on the gateway monitors the agent and speaks meaningful state changes. It does not speak routine quiet-period check-ins. When the agent reports done, a separate Hermes run attempts independent read-only checks against the original request and acceptance criteria. If it records a verified result, the gateway closes the delegated task and announces the outcome. Otherwise the task stays open with a specific review note. The user can still confirm an outcome with `resolve_delegated_task`.
+
+An `archive all` request uses one bulk call and one spoken count. The first sweep keeps finished tasks with unread results in the inbox. If the owner repeats the request after hearing that those results were skipped, `include_unread` clears them too; the records remain in the private archive.
 
 **`quick`.** A short read-only lookup that Hermes answers itself, without starting agents.
 
@@ -135,7 +137,9 @@ Recovery is explicit and offline:
 
 Never change an unknown task back to queued or retry it without checking external effects.
 
-An unclean process exit can leave the store lock behind. Confirm that no gateway process is using the state file, then run `hermes-live tasks unlock --confirm-no-gateway`. The store never steals a lock on a timer because two writers are worse than a manual recovery step.
+An unclean process exit (a crash, a SIGKILL, a reboot) can leave the store lock behind. On startup the gateway takes over such a lock by itself only when its owner provably cannot write any more: the lock was taken on this host, and either in an earlier boot (the lock records the kernel boot id) or by a process that no longer exists. It logs `reclaimed task-state lock from a gateway that is gone` when it does. It never takes a lock whose owner PID is alive, however long it has stalled, and never one from another host or with unreadable metadata. Two writers are worse than a manual recovery step, so those cases still need an operator: confirm that no gateway process is using the state file, then run `hermes-live tasks unlock --confirm-no-gateway`.
+
+`serve` gives up on a shutdown that has not finished within 20 seconds, well inside systemd's default 90-second stop timeout. It logs `hermes-live shutdown stalled; exiting` with the handles still open, and every shutdown logs a `shutdown phase` line per step, so a slow stop shows where it waited.
 
 ## Completion Notifications
 

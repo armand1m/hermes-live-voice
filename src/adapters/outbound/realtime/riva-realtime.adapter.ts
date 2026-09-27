@@ -10,6 +10,7 @@ import { RivaEchoGuard } from "./riva-echo-guard.js";
 import { SentenceChunker, SseJsonDecoder, ThinkStripper, ToolCallAssembler } from "./brain-stream.js";
 import { normalizePcm16Audio } from "../../../domain/audio/pcm.js";
 import { DEFAULT_SPOKEN_MAX_CHARS, prepareSpokenContent } from "../../../domain/speech/spoken-content.js";
+import { coalesceToolSpeech, type ToolSpeechResult } from "../../../domain/speech/tool-speech-batch.js";
 import type { RealtimeResponseTruncation } from "../../../domain/protocol/client-protocol.js";
 
 const ASR_RATE = 16_000;
@@ -24,12 +25,16 @@ const BRAIN_RETRY_TOKEN_CEILING = 8_192;
 const BRAIN_TIMEOUT_MS = 90_000;
 const TTS_TIMEOUT_MS = 90_000;
 const ASR_FINAL_TIMEOUT_MS = 15_000;
+const SHORT_FRAGMENT_WAIT_MS = 1_100;
 const MAX_HISTORY = 12;
 
 type JsonObject = Record<string, unknown>;
 export type BrainMessage = { role: "system" | "user" | "assistant" | "tool"; content: string; tool_call_id?: string; tool_calls?: unknown[] };
 
 /** Bridges NVIDIA Speech NIM's separate ASR/TTS sockets to Hermes' live session. */
+/** Quiet period after which settled receipts stop waiting for slower sibling calls. */
+const TOOL_BATCH_SPEECH_GRACE_MS = 2_500;
+
 export class RivaRealtimeAdapter implements LiveModelAdapter {
   constructor(
     private readonly config: AppConfig["riva"],
@@ -49,6 +54,13 @@ export class RivaRealtimeAdapter implements LiveModelAdapter {
 class RivaRealtimeSession implements LiveModelSession {
   private readonly history: BrainMessage[] = [];
   private readonly pendingCalls = new Map<string, LiveToolCall>();
+  /**
+   * Settled results of the current tool-call batch. Receipts are spoken once
+   * per batch, coalesced, so a fan-out of identical calls ("archive these 26
+   * tasks") yields one counted sentence instead of 26 copies of the same one.
+   */
+  private batchResults: Array<ToolSpeechResult & { suppressSpeech: boolean }> = [];
+  private batchFlushTimer?: NodeJS.Timeout;
   private queue: Promise<void> = Promise.resolve();
   private activeAbort?: AbortController;
   private tts?: WebSocket;
@@ -58,6 +70,7 @@ class RivaRealtimeSession implements LiveModelSession {
   private transcriptParts: string[] = [];
   private transcriptTimer?: ReturnType<typeof setTimeout>;
   private transcriptDone?: Promise<void>;
+  private shortFragment?: { text: string; timer: ReturnType<typeof setTimeout> };
   private resolveTranscript?: () => void;
   private asrReconnect?: Promise<void>;
   private asrKeepalive?: ReturnType<typeof setInterval>;
@@ -131,6 +144,7 @@ class RivaRealtimeSession implements LiveModelSession {
   async sendText(text: string): Promise<void> {
     const input = text.trim();
     if (!input || this.closed) return;
+    this.flushShortFragment();
     this.enqueue(() => this.respond(input));
   }
 
@@ -138,6 +152,9 @@ class RivaRealtimeSession implements LiveModelSession {
     // Barge-in invalidates queued speech too: a receipt that has not started
     // speaking yet is stale and must die before it reaches synthesis.
     this.speechEpoch += 1;
+    this.batchResults = [];
+    if (this.batchFlushTimer) clearTimeout(this.batchFlushTimer);
+    this.batchFlushTimer = undefined;
     if (this.activeResponseId === undefined && this.queuedSpeech === 0) return false;
     if (this.activeResponseId !== undefined) {
       this.generation += 1;
@@ -153,11 +170,36 @@ class RivaRealtimeSession implements LiveModelSession {
     if (!call.id || !this.pendingCalls.delete(call.id) || this.closed) return;
     const spoken = typeof response.spoken_response === "string" ? response.spoken_response.trim() : "";
     this.history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(response) });
-    if (spoken) {
-      if (!options?.suppressSpeech) this.enqueueSpeech(spoken);
+    this.batchResults.push({ name: call.name, response, suppressSpeech: options?.suppressSpeech === true });
+    if (this.pendingCalls.size > 0) {
+      // A slow sibling (a Hermes round trip) must not hold ready receipts
+      // hostage, but a fan-out settles one call after another: speak once
+      // the batch has been quiet for a short grace, not at a fixed deadline.
+      if (spoken || this.batchFlushTimer) {
+        if (this.batchFlushTimer) clearTimeout(this.batchFlushTimer);
+        this.batchFlushTimer = setTimeout(() => this.flushToolBatch(), TOOL_BATCH_SPEECH_GRACE_MS);
+        this.batchFlushTimer.unref?.();
+      }
       return;
     }
-    if (this.pendingCalls.size === 0) this.enqueue(() => this.completeToolResponse());
+    this.flushToolBatch();
+  }
+
+  /**
+   * Speak the batch's receipts as one coalesced line. Results the line does
+   * not cover (data for the brain, an unexplained failure) hand the turn back
+   * to the brain once the last call settles, exactly as a lone receipt-less
+   * call always has; the brain sees the spoken receipts in history.
+   */
+  private flushToolBatch(): void {
+    if (this.batchFlushTimer) clearTimeout(this.batchFlushTimer);
+    this.batchFlushTimer = undefined;
+    const results = this.batchResults;
+    this.batchResults = [];
+    // Receipts another speaker already voiced (sidecar) count as covered.
+    const { text, uncovered } = coalesceToolSpeech(results.filter((result) => !result.suppressSpeech));
+    if (text) this.enqueueSpeech(text);
+    if (this.pendingCalls.size === 0 && uncovered > 0) this.enqueue(() => this.completeToolResponse());
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
@@ -170,7 +212,11 @@ class RivaRealtimeSession implements LiveModelSession {
     this.closed = true;
     this.generation += 1;
     this.speechEpoch += 1;
+    if (this.batchFlushTimer) clearTimeout(this.batchFlushTimer);
+    this.batchFlushTimer = undefined;
     this.clearTranscriptTimer();
+    if (this.shortFragment) clearTimeout(this.shortFragment.timer);
+    this.shortFragment = undefined;
     this.clearAsrKeepalive();
     this.releaseTranscript();
     this.activeAbort?.abort();
@@ -216,6 +262,34 @@ class RivaRealtimeSession implements LiveModelSession {
       this.params.callbacks.onDroppedTurn?.({ kind: "echo", text: input });
       return;
     }
+    this.routeVoiceTranscript(input);
+  }
+
+  private routeVoiceTranscript(text: string): void {
+    const earlier = this.shortFragment;
+    if (earlier) {
+      clearTimeout(earlier.timer);
+      this.shortFragment = undefined;
+    }
+    const input = earlier ? `${earlier.text} ${text}` : text;
+    if (isShortSpeechFragment(input)) {
+      const timer = setTimeout(() => this.flushShortFragment(), SHORT_FRAGMENT_WAIT_MS);
+      timer.unref?.();
+      this.shortFragment = { text: input, timer };
+      return;
+    }
+    this.dispatchVoiceTranscript(input);
+  }
+
+  private flushShortFragment(): void {
+    const pending = this.shortFragment;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.shortFragment = undefined;
+    if (!this.closed) this.dispatchVoiceTranscript(pending.text);
+  }
+
+  private dispatchVoiceTranscript(input: string): void {
     this.params.callbacks.onEvent({ type: "text", speaker: "user", text: input, final: true });
     this.enqueue(() => this.respond(input));
   }
@@ -781,6 +855,17 @@ function normalizeTranscriptText(text: string): string {
   // ("that's" ≡ "thats"); ASR output spaces its punctuation, so words that
   // sit directly against punctuation are rare.
   return text.toLowerCase().replace(/\p{P}+/gu, "").replace(/\s+/g, " ").trim();
+}
+
+/** Hold a tiny ASR fragment briefly so a split utterance can finish. */
+function isShortSpeechFragment(text: string): boolean {
+  const words = text.match(/[\p{L}\p{N}']+/gu) ?? [];
+  if (words.length === 0 || words.length > 2) return false;
+  const normalized = words.join(" ").toLowerCase();
+  return !new Set([
+    "hello", "hey", "hi", "yes", "no", "ok", "okay", "thanks", "thank you",
+    "bye", "goodbye", "stop", "cancel", "pause", "resume", "archive all",
+  ]).has(normalized);
 }
 
 function transcriptTokens(normalized: string): Set<string> {

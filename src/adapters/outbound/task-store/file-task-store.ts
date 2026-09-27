@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, rename, rmdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, rename, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -59,6 +59,8 @@ const TaskStoreLockOwnerSchema = z.object({
   pid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   hostname: z.string().trim().min(1).max(255),
   acquiredAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  /** Kernel boot id (Linux) when the lock was taken: a different boot proves the owner is gone. */
+  bootId: z.string().regex(/^[0-9a-f-]{36}$/u).optional(),
 }).strict();
 
 type TaskStoreLockOwner = z.infer<typeof TaskStoreLockOwnerSchema>;
@@ -93,7 +95,11 @@ export interface FileTaskStoreOptions {
   terminalReserveSlots?: number;
   automaticPruning?: boolean;
   now?: () => number;
+  /** Told when startup took over a lock whose owner is provably gone. */
+  onStaleLockReclaimed?: (owner: { pid: number; hostname: string; acquiredAt: number; reason: StaleLockReason }) => void;
 }
+
+export type StaleLockReason = "owner_process_exited" | "host_rebooted";
 
 export interface ClearAbandonedTaskStoreLockResult {
   cleared: boolean;
@@ -144,6 +150,7 @@ export class FileTaskStore implements TaskStorePort {
   private readonly terminalReserveSlots: number;
   private readonly automaticPruning: boolean;
   private readonly now: () => number;
+  private readonly onStaleLockReclaimed?: FileTaskStoreOptions["onStaleLockReclaimed"];
   private capacityLimitBytes: number;
   private records?: Map<string, TaskRecord>;
   private documentUpdatedAt = 0;
@@ -175,6 +182,7 @@ export class FileTaskStore implements TaskStorePort {
     );
     this.automaticPruning = options.automaticPruning !== false;
     this.now = options.now ?? Date.now;
+    this.onStaleLockReclaimed = options.onStaleLockReclaimed;
     this.capacityLimitBytes = this.maxStoreBytes;
   }
 
@@ -434,10 +442,11 @@ export class FileTaskStore implements TaskStorePort {
         .filter((record) => isTaskTerminal(record.status))
         .filter((record) => !ownerId || record.ownerId === ownerId)
         .sort((left, right) => left.updatedAt - right.updatedAt || left.taskId.localeCompare(right.taskId));
-      // A sweep must never swallow a terminal outcome the user has not been
-      // told about yet. Unread items stay in the inbox for an explicit
-      // single-task archive or a later acknowledgement.
-      const eligible = finished.filter((record) => !record.notification.unread);
+      // Preserve unread results by default. An explicit "archive all" after
+      // the owner hears this limitation may opt into clearing them as well.
+      const eligible = options.includeUnread
+        ? finished
+        : finished.filter((record) => !record.notification.unread);
       const skippedUnread = finished.length - eligible.length;
       if (eligible.length > 0) {
         const merged = new Map(archive.tasks.map((task) => [task.taskId, task]));
@@ -917,6 +926,9 @@ export class FileTaskStore implements TaskStorePort {
     try {
       await mkdir(this.lockDirectory, { mode: 0o700 });
     } catch (error) {
+      if (isNodeError(error, "EEXIST") && await this.reclaimDeadOwnerLock()) {
+        return this.acquireLock();
+      }
       if (isNodeError(error, "EEXIST")) {
         throw new TaskStoreLockedError(
           `Task state is already owned by another gateway: ${this.filePath}. ` +
@@ -935,6 +947,7 @@ export class FileTaskStore implements TaskStorePort {
         pid: process.pid,
         hostname: hostname(),
         acquiredAt: parseTaskTimestamp(this.now(), "Lock timestamp"),
+        ...(await currentBootId().then((bootId) => (bootId ? { bootId } : {}))),
       };
       const payload = `${JSON.stringify(TaskStoreLockOwnerSchema.parse(owner))}\n`;
       handle = await open(
@@ -959,6 +972,57 @@ export class FileTaskStore implements TaskStorePort {
       });
       throw error;
     }
+  }
+
+  /**
+   * Take over a lock whose owner provably cannot write any more: it was taken
+   * on this host and either in an earlier boot or by a process that no longer
+   * exists. A SIGKILLed or crashed gateway, or a reboot, otherwise leaves a
+   * lock that blocks every restart until an operator clears it (on
+   * 2026-09-25 a reboot kept the gateway down for about 23 hours).
+   *
+   * A live owner PID is never reclaimed, however stalled it is, and neither is
+   * a lock from another host or with unreadable metadata; those still need
+   * `hermes-live tasks unlock --confirm-no-gateway`. The takeover renames the
+   * lock aside atomically and re-checks it was still the dead owner's, so two
+   * gateways starting at once cannot remove each other's fresh lock.
+   */
+  private async reclaimDeadOwnerLock(): Promise<boolean> {
+    let owner: TaskStoreLockOwner | undefined;
+    try {
+      owner = await readLockOwner(this.lockOwnerPath, { allowMissing: true });
+    } catch {
+      return false;
+    }
+    if (!owner || owner.hostname !== hostname()) return false;
+    const bootId = await currentBootId();
+    const reason: StaleLockReason | undefined = owner.bootId && bootId && owner.bootId !== bootId
+      ? "host_rebooted"
+      : !isProcessAlive(owner.pid)
+        ? "owner_process_exited"
+        : undefined;
+    if (!reason) return false;
+
+    const tombstone = `${this.lockDirectory}.stale-${randomUUID()}`;
+    try {
+      await rename(this.lockDirectory, tombstone);
+    } catch (error) {
+      // Someone else reclaimed or released it first: just retry the mkdir.
+      if (isNodeError(error, "ENOENT")) return true;
+      throw error;
+    }
+    const moved = await readLockOwner(join(tombstone, LOCK_OWNER_FILENAME), { allowMissing: true }).catch(() => undefined);
+    if (moved?.token !== owner.token) {
+      // A concurrent starter replaced the dead lock with its own between our
+      // read and rename: put its lock back and let it keep ownership.
+      await rename(tombstone, this.lockDirectory).catch(() => undefined);
+      return false;
+    }
+    await unlink(join(tombstone, LOCK_OWNER_FILENAME)).catch(() => undefined);
+    await rmdir(tombstone).catch(() => undefined);
+    await syncDirectory(this.directory);
+    this.onStaleLockReclaimed?.({ pid: owner.pid, hostname: owner.hostname, acquiredAt: owner.acquiredAt, reason });
+    return true;
   }
 
   private async assertLockOwned(): Promise<void> {
@@ -1252,6 +1316,19 @@ async function readLockOwner(
   } finally {
     await handle.close();
   }
+}
+
+let bootIdPromise: Promise<string | undefined> | undefined;
+
+/** Linux kernel boot id; undefined elsewhere (PID liveness still applies). */
+function currentBootId(): Promise<string | undefined> {
+  bootIdPromise ??= readFile("/proc/sys/kernel/random/boot_id", "utf8")
+    .then((value) => {
+      const trimmed = value.trim();
+      return /^[0-9a-f-]{36}$/u.test(trimmed) ? trimmed : undefined;
+    })
+    .catch(() => undefined);
+  return bootIdPromise;
 }
 
 function isProcessAlive(pid: number): boolean {

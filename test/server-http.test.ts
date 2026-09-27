@@ -18,6 +18,7 @@ import {
   type TaskSupervisorRuntime,
 } from "../src/adapters/inbound/http/server.js";
 import { createTaskNarrationService } from "../src/application/live-gateway/task-narration.service.js";
+import type { ExternalAgentMonitor } from "../src/application/external-work/external-agent-monitor.js";
 import type { NarratorLlmClient } from "../src/adapters/outbound/narrator/narrator-llm.client.js";
 
 const openServers: Array<{ close(): Promise<void> }> = [];
@@ -991,6 +992,72 @@ describe("HTTP server", () => {
     expect(summarize).toHaveBeenCalledTimes(1);
     // Records are resolved from the gateway's own inbox, never client input.
     expect(taskSupervisor.get).toHaveBeenCalledWith(expect.any(String), record.taskId);
+  });
+
+  it("serves the task inspector trace with Hermes activity and linked agent terminals", async () => {
+    const record = seededCompletedTaskRecord();
+    const trace = [
+      { seq: 1, at: 1, kind: "tool", title: "terminal", text: "npm test", state: "ok", result: "3 passed", durationMs: 1200 },
+      { seq: 2, at: 2, kind: "text", text: "All green.\n\n- tests: ok" },
+    ];
+    const taskSupervisor = {
+      registerOwner: vi.fn(() => "owner_test"),
+      initialize: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      health: vi.fn(async () => undefined),
+      get: vi.fn(async (_owner: string, taskId: string) => (taskId === record.taskId ? record : undefined)),
+      runTrace: vi.fn(async (_owner: string, taskId: string) => (taskId === record.taskId ? trace : undefined)),
+    } as unknown as TaskSupervisorRuntime;
+    const watch = createAgentWatchRecord({
+      ownerId: hashWatchOwnerId("agent:main:hermes-live:profile:default:user:voice"),
+      host: "exodia",
+      harness: "herdr",
+      agentSessionValue: "session-abcdef123456789",
+      paneId: "w4:p1",
+      objective: "Run the checks",
+      acceptanceCriteria: ["checks pass"],
+      linkedTaskId: record.taskId,
+      now: 1_780_000_000_000,
+    });
+    const inspectLinkedTask = vi.fn(async () => [{ watch, output: "$ npm test\n  3 passed\n\n" }]);
+    const externalMonitor = {
+      subscribe: vi.fn(() => () => undefined),
+      initialize: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      inspectLinkedTask,
+    } as unknown as ExternalAgentMonitor;
+    const server = await startServer({
+      config: testConfig({ server: { authToken: "secret-token" } }),
+      hermes: fakeHermes(),
+      liveModel: new MockLiveAdapter(),
+      taskSupervisor,
+      externalMonitor,
+      logger: fakeLogger(),
+    });
+    openServers.push(server);
+
+    const url = (taskId: string) => `${server.url}/v1/task-trace?taskId=${encodeURIComponent(taskId)}`;
+    const auth = { authorization: "Bearer secret-token" };
+    expect((await fetch(url(record.taskId))).status).toBe(401);
+    expect((await fetch(url(record.taskId), { method: "POST", headers: auth })).status).toBe(405);
+    expect((await fetch(url("not a task id"), { headers: auth })).status).toBe(400);
+    expect((await fetch(url("task_00000000000000000000000000000000"), { headers: auth })).status).toBe(404);
+
+    const response = await fetch(url(record.taskId), { headers: auth });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.task).toMatchObject({ taskId: record.taskId, state: "completed", result: { output: "3 checks passed" } });
+    expect(body.hermes.entries).toEqual(trace);
+    expect(body.agents).toEqual([expect.objectContaining({
+      watchId: watch.watchId,
+      host: "exodia",
+      paneId: "w4:p1",
+      agentSession: "session-abcd",
+      objective: "Run the checks",
+      // Trailing blank lines are trimmed; the terminal's own spacing is kept.
+      output: "$ npm test\n  3 passed",
+    })]);
+    expect(inspectLinkedTask).toHaveBeenCalledWith("agent:main:hermes-live:profile:default:user:voice", record.taskId, 200);
   });
 
   it("answers 503 when no narrator LLM is configured and 502 when it fails", async () => {

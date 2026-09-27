@@ -25,6 +25,7 @@ import type {
 const DEFAULT_COMMAND_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const READ_OUTPUT_BUDGET = 256 * 1024;
+const MAX_READ_LINES = 400;
 
 export interface CommandRunner {
   run(
@@ -103,7 +104,8 @@ export class HerdrExternalAgentAdapter implements ExternalAgentPort {
     maxLines: number,
     options: { signal?: AbortSignal } = {},
   ): Promise<string> {
-    const lines = Math.max(1, Math.min(80, Math.floor(maxLines)));
+    // Monitoring reads a few lines; the task inspector asks for a screenful.
+    const lines = Math.max(1, Math.min(MAX_READ_LINES, Math.floor(maxLines)));
     const validatedPane = PaneIdSchema.parse(paneId);
     const args = ["agent", "read", validatedPane, "--lines", String(lines), "--format", "text"];
     try {
@@ -163,15 +165,19 @@ export class HerdrExternalAgentAdapter implements ExternalAgentPort {
       return [this.options.herdrExecutable, ...herdrArgs];
     }
     if (host === this.options.remoteHost) {
-      // mssh takes one remote command string. Every interpolated value is
-      // either a constant flag or pattern-validated (pane id, integer line
-      // count), so nothing user-controlled can reach a shell metacharacter.
+      // mssh takes one remote command string and appends it to a PATH
+      // bootstrap, so the remote shell parses it. Each argument that could
+      // contain shell metacharacters (a repository path with spaces, a
+      // multi-line objective, a pane-setup command) must therefore be
+      // single-quoted so it reaches herdr as one intact argument. Args that
+      // are already shell-safe (flags, pane ids, integers) are left bare.
       // The remote resolves herdr from the mssh PATH bootstrap: the local
       // absolute executable path does not exist on the remote host, so only
       // the bare name may be shipped (2026-09-24: "no such file or
       // directory" on mac-mini when the exodia path was embedded verbatim).
       const remoteHerdr = basename(this.options.herdrExecutable);
-      return [this.options.msshExecutable, [remoteHerdr, ...herdrArgs].join(" ")];
+      const quoted = [remoteHerdr, ...herdrArgs].map((arg) => shellQuoteForRemote(arg));
+      return [this.options.msshExecutable, quoted.join(" ")];
     }
     throw new HerdrExternalAgentError(`No transport configured for host ${host}.`);
   }
@@ -272,4 +278,23 @@ function unwrapTextOutput(stdout: string): string {
     }
   }
   return stdout;
+}
+
+/**
+ * POSIX-shell single-argument quoting for the remote (mssh) transport.
+ *
+ * The remote side parses the command string with a real shell, so any
+ * argument that is not already shell-safe must be wrapped in single quotes
+ * with embedded single quotes escaped as the classic `'\''` sequence.
+ * Arguments made only of shell-safe characters (flags, pane ids, integers)
+ * pass through unchanged so existing call sites keep producing the exact
+ * same command string they did before.
+ */
+function shellQuoteForRemote(arg: string): string {
+  if (arg.length === 0) return "''";
+  // Shell-safe charset: alphanumerics and characters that the POSIX shell
+  // treats as literal inside an unquoted token. Anything outside this set
+  // (spaces, quotes, metacharacters, unicode) triggers quoting.
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
 }

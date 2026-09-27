@@ -1576,6 +1576,47 @@ describe("live gateway WebSocket", () => {
     expect(listResponse?.tasks).toHaveLength(100);
   });
 
+  it("archives an explicit list of tasks in one tool call with one counted receipt", async () => {
+    const config = testConfig();
+    const finished = [0, 1, 2].map((index) => seededCompletedTask(
+      defaultSessionKey,
+      `Finished ${index}`,
+      Date.now() - 10_000 + index,
+      `run_seed_batch_${index}`,
+      true,
+    ));
+    await seedTaskState(config, finished);
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+    await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+
+    provider.emit({
+      type: "tool_call",
+      call: {
+        id: "archive_batch",
+        name: "archive_background_task",
+        args: { task_ids: [...finished.map((task) => task.taskId), "task_ffffffffffffffffffffffffffffffff"] },
+      },
+    });
+    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "archive_batch")).resolves.toMatchObject({
+      response: {
+        ok: false,
+        archived: 3,
+        task_ids: finished.map((task) => task.taskId),
+        failed: [expect.objectContaining({ task_id: "task_ffffffffffffffffffffffffffffffff" })],
+        spoken_response: "Done — 3 tasks archived. One task couldn't be archived; it may still be running or already gone.",
+      },
+    });
+
+    provider.emit({
+      type: "tool_call",
+      call: { id: "archive_mixed", name: "archive_background_task", args: { task_ids: [finished[0]!.taskId], all_finished: true } },
+    });
+    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "archive_mixed")).resolves.toMatchObject({
+      response: { ok: false },
+    });
+  });
+
   it("claims completion speech once across sessions and broadcasts acknowledgement to every client", async () => {
     const config = testConfig();
     const record = seededCompletedTask(

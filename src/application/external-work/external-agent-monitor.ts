@@ -96,6 +96,8 @@ interface HostState {
   timer?: unknown;
 }
 
+const MAX_INSPECTED_WATCHES = 3;
+
 export class ExternalAgentMonitor {
   private readonly store: AgentWatchStorePort;
   private readonly agents: ExternalAgentPort;
@@ -194,6 +196,29 @@ export class ExternalAgentMonitor {
 
   async listWatches(ownerIdentity: string): Promise<AgentWatchRecord[]> {
     return this.store.list({ ownerId: hashWatchOwnerId(ownerIdentity) });
+  }
+
+  /**
+   * Inspection read for the task inspector: the owner's watches linked to one
+   * task (newest first) with fresh terminal output. Observe-only, like every
+   * other read here; a failed read degrades to an error string per watch.
+   */
+  async inspectLinkedTask(
+    ownerIdentity: string,
+    taskId: string,
+    maxLines: number,
+  ): Promise<Array<{ watch: AgentWatchRecord; output?: string; readError?: string }>> {
+    const watches = (await this.listWatches(ownerIdentity))
+      .filter((watch) => watch.linkedTaskId === taskId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, MAX_INSPECTED_WATCHES);
+    return Promise.all(watches.map(async (watch) => {
+      try {
+        return { watch, output: await this.agents.readRecentOutput(watch.host, watch.paneId, maxLines) };
+      } catch (error) {
+        return { watch, readError: error instanceof Error ? error.message.slice(0, 300) : "Output read failed." };
+      }
+    }));
   }
 
   /** On-request discovery: one host snapshot, serialized with polling. */

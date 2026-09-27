@@ -3,12 +3,12 @@ import type { ExternalMonitorEvent } from "./external-agent-monitor.js";
 
 /**
  * Progress policy for external work (plan §D): which monitor events deserve
- * speech, and what a quiet-period check-in may honestly say. Templates only —
+ * speech. Templates only —
  * no model call. Every message states evidence; none invents progress or
  * treats observed idleness as completion.
  */
 
-/** Two minutes without a spoken report while tracked work is active. */
+/** Legacy quiet-period interval; the live gateway no longer schedules it. */
 export const EXTERNAL_CHECK_IN_MS = 2 * 60_000;
 export const MAX_EXTERNAL_ANNOUNCEMENT_CHARS = 500;
 
@@ -34,9 +34,8 @@ export function externalAnnouncementFor(event: ExternalMonitorEvent): ExternalAn
     case "state-change": {
       const state = watch.lastObserved?.state;
       const evidence = watch.lastObserved?.excerpt ? ` Last output: ${trimExcerpt(watch.lastObserved.excerpt)}.` : "";
-      // Delegated work only closes on the owner's word: say how, once checked.
       const closeHint = state === "done" && watch.linkedTaskId
-        ? " Once you've checked it, tell me to close the task."
+        ? " I'm checking the result against your request."
         : "";
       const message = stateMessage(state, where) + evidence + closeHint;
       return {
@@ -71,9 +70,8 @@ export function externalAnnouncementFor(event: ExternalMonitorEvent): ExternalAn
 }
 
 /**
- * Honest check-in (plan §D): a brief spoken report while tracked work stays
- * active and nothing has been announced for two minutes. Says when there is
- * no new evidence; never invents a percentage.
+ * Legacy check-in formatter retained for existing callers. The live gateway
+ * speaks only meaningful state changes and no longer schedules these.
  */
 export function externalCheckInMessage(watches: readonly AgentWatchRecord[], quietMs: number): ExternalAnnouncement | undefined {
   const active = watches.filter((watch) => watch.status !== "stopped");
@@ -103,7 +101,7 @@ function stateMessage(state: string | undefined, where: string): string {
     case "blocked":
       return `The agent on ${where} is blocked and waiting for input.`;
     case "done":
-      return `The agent on ${where} reports done — verify the outcome before treating the work as complete.`;
+      return `The agent on ${where} reports done; its result needs verification.`;
     case "missing":
       return `The watched agent no longer appears on ${where}.`;
     default:

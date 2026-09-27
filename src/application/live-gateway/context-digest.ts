@@ -14,8 +14,8 @@ export const CONTEXT_DIGEST_MEMORY_FILE_BYTES = 64 * 1024;
 export const CONTEXT_DIGEST_DEADLINE_MS = 2_000;
 export const RECENT_CONTEXT_SESSIONS = 8;
 
-export const FULL_CONTEXT_BUDGETS = { user: 600, memory: 900, sessions: 450, skills: 250 } as const;
-export const COMPACT_CONTEXT_BUDGETS = { user: 300, memory: 450, sessions: 250, skills: 120 } as const;
+export const FULL_CONTEXT_BUDGETS = { user: 1_000, memory: 900, sessions: 450, skills: 250 } as const;
+export const COMPACT_CONTEXT_BUDGETS = { user: 850, memory: 450, sessions: 250, skills: 120 } as const;
 
 const TRUNCATED_MARKER = "…(truncated)";
 

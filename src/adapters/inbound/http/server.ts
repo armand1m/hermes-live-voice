@@ -39,6 +39,7 @@ import {
 } from "../../../application/live-gateway/laya-shadow.js";
 import { narratorClientFromConfig } from "../../outbound/narrator/narrator-llm.client.js";
 import { createTaskNarrationService, type TaskNarrationService } from "../../../application/live-gateway/task-narration.service.js";
+import { createTaskInspectionService, type TaskInspectionService } from "../../../application/live-gateway/task-inspection.service.js";
 import { projectTaskSnapshot } from "../../../application/live-gateway/task-public-projection.js";
 import { FileTaskStore } from "../../outbound/task-store/file-task-store.js";
 import { FileAgentWatchStore } from "../../outbound/external-work/file-agent-watch-store.js";
@@ -133,6 +134,7 @@ export async function startServer({
       maxRecords: config.tasks.historyLimit + config.tasks.maxConcurrent + config.tasks.maxQueued,
       retentionMs: config.tasks.retentionMs,
       terminalReserveSlots: config.tasks.maxConcurrent,
+      onStaleLockReclaimed: (owner) => logger.warn("reclaimed task-state lock from a gateway that is gone", owner),
     }),
     hermes,
     maxConcurrent: config.tasks.maxConcurrent,
@@ -282,6 +284,13 @@ export async function startServer({
   // Process/host signals for the browser diagnostics overlay (GET /v1/metrics).
   const metrics = createGatewayMetricsCollector();
 
+  const taskInspection = createTaskInspectionService({
+    tasks: taskSupervisor,
+    ownerId: defaultOwnerId,
+    ownerIdentity: defaultSessionKey,
+    ...(externalMonitor ? { monitor: externalMonitor } : {}),
+  });
+
   const server = createServer(async (req, res) => {
     try {
       await handleHttp(req, res, {
@@ -291,6 +300,7 @@ export async function startServer({
         taskOwnerId: defaultOwnerId,
         taskOwnerIdentity: defaultSessionKey,
         narration,
+        taskInspection,
         ...(delegations ? { delegations } : {}),
         logger,
         sessions,
@@ -395,6 +405,17 @@ export async function startServer({
   const close = (): Promise<void> => {
     if (!closePromise) {
       closePromise = (async () => {
+        // Each phase logs its duration: a shutdown that outlives the service
+        // manager's stop timeout gets SIGKILLed and leaves the task-state lock
+        // behind, and these lines are the only record of where it stalled.
+        const shutdownStartedAt = Date.now();
+        let phaseStartedAt = shutdownStartedAt;
+        const phase = (name: string) => {
+          const now = Date.now();
+          logger.info("shutdown phase", { phase: name, ms: now - phaseStartedAt, totalMs: now - shutdownStartedAt });
+          phaseStartedAt = now;
+        };
+        logger.info("shutdown started", { sessions: sessions.size, websocketClients: wss.clients.size });
         // Stop accepting HTTP requests and WebSocket upgrades before waiting
         // for any client/provider cleanup.
         const httpClosing = closeHttpServer(server);
@@ -421,11 +442,13 @@ export async function startServer({
         } catch (error) {
           shutdownFailures.push(error);
         }
+        phase("sessions");
         try {
           await closeWebSocketServer(wss);
         } catch (error) {
           shutdownFailures.push(error);
         }
+        phase("websockets");
         try {
           server.closeAllConnections();
         } catch (error) {
@@ -452,6 +475,7 @@ export async function startServer({
         } catch (error) {
           shutdownFailures.push(error);
         }
+        phase("http");
         // Task-state ownership must be released even when transport teardown
         // reports an error; otherwise a normal shutdown can look like a crash.
         try {
@@ -459,16 +483,19 @@ export async function startServer({
         } catch (error) {
           shutdownFailures.push(error);
         }
+        phase("tasks");
         try {
           await externalMonitor?.close();
         } catch (error) {
           shutdownFailures.push(error);
         }
+        phase("external-monitor");
         try {
           knowledge?.close();
         } catch (error) {
           shutdownFailures.push(error);
         }
+        phase("knowledge");
         if (shutdownFailures.length === 1) throw shutdownFailures[0];
         if (shutdownFailures.length > 1) {
           throw new AggregateError(
@@ -654,6 +681,8 @@ async function handleHttp(
     taskOwnerIdentity: string;
     /** Present only when a narrator LLM is configured. */
     narration?: TaskNarrationService;
+    /** Task inspector read model (Hermes trace + delegated agent terminals). */
+    taskInspection?: TaskInspectionService;
     /** Present only when external work is enabled. */
     delegations?: Pick<DelegationService, "delegate">;
     logger: Logger;
@@ -690,6 +719,7 @@ async function handleHttp(
     "/sfx.js": ["sfx.js", "text/javascript; charset=utf-8"],
     "/markdown.js": ["markdown.js", "text/javascript; charset=utf-8"],
     "/task-narrator.js": ["task-narrator.js", "text/javascript; charset=utf-8"],
+    "/task-inspector.js": ["task-inspector.js", "text/javascript; charset=utf-8"],
     "/brain-status.json": ["brain-status.json", "application/json; charset=utf-8"],
     "/connection-supervisor.js": ["connection-supervisor.js", "text/javascript; charset=utf-8"],
   };
@@ -909,6 +939,33 @@ async function handleHttp(
     }
     return;
   }
+  if (url.pathname === "/v1/task-trace") {
+    if (req.method !== "GET") {
+      methodNotAllowed(req, res, "GET");
+      return;
+    }
+    if (!options.taskInspection) {
+      json(req, res, 503, { status: "inspection_disabled" });
+      return;
+    }
+    const taskId = (url.searchParams.get("taskId") ?? "").trim();
+    if (!TASK_ID_PATTERN.test(taskId)) {
+      json(req, res, 400, { status: "invalid_request", error: "taskId must be a task id." });
+      return;
+    }
+    try {
+      const inspection = await options.taskInspection.inspect(taskId);
+      if (!inspection) {
+        json(req, res, 404, { status: "not_found" });
+        return;
+      }
+      json(req, res, 200, inspection);
+    } catch (error) {
+      options.logger.warn("task inspection failed", { taskId, error: errorToMessage(error) });
+      json(req, res, 502, { status: "inspection_failed", error: errorToMessage(error) });
+    }
+    return;
+  }
   if (url.pathname === "/v1/delegations") {
     if (req.method !== "POST") {
       methodNotAllowed(req, res, "POST");
@@ -1105,7 +1162,7 @@ function isAuthorized(req: IncomingMessage, config: AppConfig, url: URL, options
 }
 
 function requiresHttpAuth(pathname: string): boolean {
-  return pathname === "/ready" || pathname === "/v1/capabilities" || pathname === "/v1/conversations" || pathname === "/v1/metrics" || pathname === "/v1/task-narration" || pathname === "/v1/delegations";
+  return pathname === "/ready" || pathname === "/v1/capabilities" || pathname === "/v1/conversations" || pathname === "/v1/metrics" || pathname === "/v1/task-narration" || pathname === "/v1/task-trace" || pathname === "/v1/delegations";
 }
 
 function isWebSocketOriginAllowed(req: IncomingMessage, config: AppConfig): boolean {

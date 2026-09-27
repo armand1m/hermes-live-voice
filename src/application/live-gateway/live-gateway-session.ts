@@ -50,12 +50,11 @@ import type { SpeechSink } from "./ports/speech-sink.port.js";
 import type { VoiceArbiter } from "./voice-arbiter.js";
 import type { ExternalAgentMonitor, ExternalMonitorEvent } from "../external-work/external-agent-monitor.js";
 import {
-  EXTERNAL_CHECK_IN_MS,
   externalAnnouncementFor,
-  externalCheckInMessage,
   type ExternalAnnouncement,
 } from "../external-work/external-announcement-policy.js";
-import { hasWatchAnnounced, hashWatchOwnerId } from "../../domain/external-work/index.js";
+import { reviewDelegatedCompletion } from "../external-work/delegated-completion-review.js";
+import { hasWatchAnnounced, hashWatchOwnerId, type AgentWatchRecord } from "../../domain/external-work/index.js";
 import type { KnowledgeService } from "../knowledge/knowledge-service.js";
 import { localRecallResult, turnContextBlock } from "../knowledge/recall.js";
 import { suggestWork, workSuggestionsSpokenSummary } from "../knowledge/work-suggester.js";
@@ -72,6 +71,7 @@ import {
   type TaskProgressTracking,
 } from "./task-progress-policy.js";
 import {
+  archiveBatchSpokenSummary,
   archiveSweepSpokenSummary,
   externalWatchesSpokenSummary,
   notificationDigest,
@@ -102,6 +102,7 @@ import {
 } from "../task-supervisor/task-queue-supervision.js";
 
 const MAX_PENDING_PROVIDER_EVENTS = 256;
+const MAX_ARCHIVE_BATCH_TASKS = 100;
 const MAX_PENDING_PROVIDER_EVENT_BYTES = 8 * 1024 * 1024;
 const MAX_PROVIDER_TRANSCRIPT_CHARS = 20_000;
 const MAX_PROVIDER_IO_WAIT_MS = 10_000;
@@ -250,16 +251,14 @@ export class LiveGatewaySession {
   /** External-work announcements (plan §D) riding the same speech flush. */
   private pendingExternalAnnouncements: ExternalAnnouncement[] = [];
   private readonly externalDeliveryAttempts = new Map<string, number>();
+  private readonly completionReviews = new Set<string>();
   private externalSubscription?: () => void;
-  private externalCheckInTimer?: ReturnType<typeof setTimeout>;
   /** Spoken progress for running Hermes tasks (progress announcements flag). */
   private readonly taskProgress = new Map<string, { record: TaskRecord; tracking: TaskProgressTracking }>();
   private pendingProgressAnnouncements: TaskProgressAnnouncement[] = [];
   private readonly reflectionTranscript = new ReflectionTranscript();
   private vadRecording?: VadSessionRecording;
   private taskProgressTimer?: ReturnType<typeof setInterval>;
-  private lastExternalAnnouncementAt?: number;
-  private sessionStartedAt = Date.now();
   private readonly claimedNotifications = new Map<string, TaskRecord>();
   private readonly notificationDeliveryAttempts = new Map<string, number>();
   private notificationFlushRunning = false;
@@ -673,9 +672,7 @@ export class LiveGatewaySession {
       // speech through the exact task-notification channel, claimed durably
       // per watch so only one voice session says each update.
       if (this.deps.externalMonitor && this.deps.config.externalWork?.progressAnnouncements === true) {
-        this.sessionStartedAt = Date.now();
         this.externalSubscription = this.deps.externalMonitor.subscribe((event) => this.handleExternalMonitorEvent(event));
-        this.armExternalCheckIn();
         void this.catchUpExternalAnnouncements();
       }
       const initialTaskSequences = new Map(initialTasks.map((record) => [record.taskId, record.sequence]));
@@ -1524,7 +1521,7 @@ export class LiveGatewaySession {
           }),
           "Memory write could not be accepted safely.",
         ).then((task) => ({
-          spoken_response: "I've sent that to Hermes to remember.",
+          spoken_response: "I'm saving that. I'll confirm when it's done.",
           ok: true,
           task_id: task.taskId,
           status: task.status,
@@ -1696,13 +1693,22 @@ export class LiveGatewaySession {
       }
       case "archive_background_task": {
         const taskId = optionalStringArg(call, "task_id");
+        const taskIds = arrayArg(call, "task_ids");
         const allFinished = booleanArg(call, "all_finished", false);
+        const includeUnread = booleanArg(call, "include_unread", false);
         const permanent = booleanArg(call, "delete", false);
-        if (!taskId && !allFinished) throw new Error("archive_background_task requires task_id or all_finished.");
-        if (taskId && allFinished) {
-          throw new Error("archive_background_task accepts either task_id or all_finished, not both.");
+        const selectors = [Boolean(taskId), Boolean(taskIds?.length), allFinished].filter(Boolean).length;
+        if (selectors === 0) throw new Error("archive_background_task requires task_id, task_ids, or all_finished.");
+        if (selectors > 1) {
+          throw new Error("archive_background_task accepts exactly one of task_id, task_ids, or all_finished.");
         }
-        if (permanent && allFinished) {
+        if (taskIds && taskIds.length > MAX_ARCHIVE_BATCH_TASKS) {
+          throw new Error(`archive_background_task accepts at most ${MAX_ARCHIVE_BATCH_TASKS} task_ids per call.`);
+        }
+        if (includeUnread && !allFinished) {
+          throw new Error("include_unread requires all_finished.");
+        }
+        if (permanent && (allFinished || taskIds)) {
           return Promise.resolve({
             ok: false,
             error: "Bulk permanent deletion is not available. Archive the finished tasks first, then delete single tasks if needed.",
@@ -1731,8 +1737,11 @@ export class LiveGatewaySession {
             status: task.status,
           }));
         }
+        if (taskIds) {
+          return this.archiveTaskBatch([...new Set(taskIds)]);
+        }
         return this.runTaskOperation(
-          () => supervisor.archiveTerminalTasks!(this.ownerId!),
+          () => supervisor.archiveTerminalTasks!(this.ownerId!, includeUnread),
           "Unable to clean up the background task inbox safely.",
         ).then((summary) => ({
           spoken_response: archiveSweepSpokenSummary(summary),
@@ -1849,7 +1858,7 @@ export class LiveGatewaySession {
             agentSessionValue: agent.agentSessionValue,
             paneId,
             objective,
-            acceptanceCriteria: arrayArg(call, "acceptance_criteria") ?? ["Outcome inspected by the owner."],
+            acceptanceCriteria: arrayArg(call, "acceptance_criteria") ?? ["The original user request is fulfilled."],
             ...(agent.workspaceId !== undefined ? { workspaceId: agent.workspaceId } : {}),
             ...(linkedTaskId ? { linkedTaskId } : {}),
             ...(this.conversation.sessionId ? { originConversationId: this.conversation.sessionId } : {}),
@@ -2996,7 +3005,6 @@ export class LiveGatewaySession {
     const message = claimed.map((item) => item.message).join(" ").slice(0, 500);
     try {
       await this.speakNotification(message);
-      this.lastExternalAnnouncementAt = Date.now();
       for (const item of claimed) {
         this.externalDeliveryAttempts.delete(item.key);
         try {
@@ -3025,7 +3033,6 @@ export class LiveGatewaySession {
     } finally {
       if (this.activeNotificationId) this.playbackDelivery.cancel(this.activeNotificationId);
       this.activeNotificationId = undefined;
-      this.armExternalCheckIn();
       if (this.notificationResponsePending) this.armNotificationResponseWatchdog();
       this.notificationFlushRunning = false;
     }
@@ -3057,9 +3064,12 @@ export class LiveGatewaySession {
     // The monitor broadcasts gateway-wide: speak only this owner's watches,
     // matching the owner-scoped check-ins and watch tools.
     if (!this.sessionKey || event.watch.ownerId !== hashWatchOwnerId(this.sessionKey)) return;
+    if (event.kind === "state-change" && event.watch.status === "watching"
+      && event.watch.lastObserved?.state === "done" && event.watch.linkedTaskId) {
+      void this.reviewDelegatedAgent(event.watch);
+    }
     const announcement = externalAnnouncementFor(event);
     if (!announcement) {
-      this.armExternalCheckIn();
       return;
     }
     // Superseded messages never pile up: a newer key for the same watch and
@@ -3081,11 +3091,12 @@ export class LiveGatewaySession {
    */
   private async catchUpExternalAnnouncements(): Promise<void> {
     const monitor = this.deps.externalMonitor;
-    if (!monitor || !this.sessionKey) return;
+    if (!monitor || !this.sessionKey || this.voiceDemoted) return;
     try {
       const watches = await monitor.listWatches(this.sessionKey);
       for (const watch of watches) {
         if (watch.status !== "watching" || !watch.lastObserved) continue;
+        if (watch.lastObserved.state === "done" && watch.linkedTaskId) void this.reviewDelegatedAgent(watch);
         const announcement = externalAnnouncementFor({ kind: "state-change", watch, previousState: undefined });
         if (!announcement || hasWatchAnnounced(watch, announcement.key)) continue;
         if (this.pendingExternalAnnouncements.some((pending) => sameExternalCategory(pending, announcement))) continue;
@@ -3097,38 +3108,55 @@ export class LiveGatewaySession {
     }
   }
 
-  /** Two-minute quiet-period check-in while tracked work stays active. */
-  private armExternalCheckIn(): void {
-    if (this.externalCheckInTimer) clearTimeout(this.externalCheckInTimer);
-    this.externalCheckInTimer = undefined;
+  /** Independently inspect a reported completion before closing delegated work. */
+  private async reviewDelegatedAgent(watch: AgentWatchRecord): Promise<void> {
+    const taskId = watch.linkedTaskId;
     const monitor = this.deps.externalMonitor;
-    if (!monitor || this.closing || this.deps.config.externalWork?.progressAnnouncements !== true) return;
-    this.externalCheckInTimer = setTimeout(() => {
-      this.externalCheckInTimer = undefined;
-      void this.evaluateExternalCheckIn();
-    }, EXTERNAL_CHECK_IN_MS);
-    this.externalCheckInTimer.unref?.();
+    if (!taskId || !monitor || !this.ownerId || !this.sessionKey || this.voiceDemoted
+      || !this.deps.taskSupervisor.resolveVerifiedDelegated
+      || this.completionReviews.has(taskId)) return;
+    this.completionReviews.add(taskId);
+    try {
+      const task = await this.deps.taskSupervisor.get(this.ownerId, taskId);
+      if (task?.status !== "delegated") return;
+      const inspected = await monitor.inspectLinkedTask(this.sessionKey, taskId, 200);
+      const agent = inspected.find((entry) => entry.watch.watchId === watch.watchId);
+      if (!agent || agent.readError || !agent.output) {
+        this.queueReviewNotice(watch, "The agent reports done, but I couldn't read its result to verify it.");
+        return;
+      }
+      const review = await reviewDelegatedCompletion(this.deps.hermes, this.sessionKey, task, watch, agent.output);
+      if (!review.verified) {
+        this.queueReviewNotice(watch, `I checked the delegated work; it still needs review. ${review.summary}`);
+        return;
+      }
+      // A pane can change identity or resume work while the review runs.
+      const currentWatch = (await monitor.listWatches(this.sessionKey)).find((entry) => entry.watchId === watch.watchId);
+      const currentTask = await this.deps.taskSupervisor.get(this.ownerId, taskId);
+      if (this.voiceDemoted || currentWatch?.status !== "watching" || currentWatch.lastObserved?.state !== "done"
+        || currentWatch.lastObserved.stateChangeSeq !== watch.lastObserved?.stateChangeSeq
+        || currentTask?.status !== "delegated") return;
+      await this.deps.taskSupervisor.resolveVerifiedDelegated(this.ownerId, taskId, review.summary);
+    } catch (error) {
+      this.deps.logger.warn("delegated completion review failed", {
+        taskId,
+        watchId: watch.watchId,
+        error: errorToMessage(error),
+      });
+      this.queueReviewNotice(watch, "The agent reports done, but I couldn't independently verify the result yet.");
+    } finally {
+      this.completionReviews.delete(taskId);
+    }
   }
 
-  private async evaluateExternalCheckIn(): Promise<void> {
+  private queueReviewNotice(watch: AgentWatchRecord, message: string): void {
     if (this.closing || this.voiceDemoted) return;
-    const monitor = this.deps.externalMonitor;
-    if (!monitor) return;
-    const quietMs = Date.now() - (this.lastExternalAnnouncementAt ?? this.sessionStartedAt ?? Date.now());
-    if (quietMs < EXTERNAL_CHECK_IN_MS) {
-      this.armExternalCheckIn();
-      return;
-    }
-    try {
-      const watches = await monitor.listWatches(this.sessionKey!);
-      const checkIn = externalCheckInMessage(watches, quietMs);
-      if (checkIn) {
-        this.pendingExternalAnnouncements.push(checkIn);
-        this.scheduleNotificationFlush();
-      }
-    } catch {
-      this.armExternalCheckIn();
-    }
+    this.pendingExternalAnnouncements.push({
+      watchId: watch.watchId,
+      key: `${watch.watchId}:review:${watch.lastObserved?.stateChangeSeq ?? watch.sequence}`,
+      message: message.slice(0, 500),
+    });
+    this.scheduleNotificationFlush();
   }
 
   private releaseNotificationClaim(taskId: string): void {
@@ -3271,10 +3299,6 @@ export class LiveGatewaySession {
     if (this.taskProgressTimer) {
       clearInterval(this.taskProgressTimer);
       this.taskProgressTimer = undefined;
-    }
-    if (this.externalCheckInTimer) {
-      clearTimeout(this.externalCheckInTimer);
-      this.externalCheckInTimer = undefined;
     }
     this.pendingExternalAnnouncements = [];
     this.stopFiller();
@@ -3434,6 +3458,34 @@ export class LiveGatewaySession {
       lastDetach: link.lastDetach
         ? { ...link.lastDetach, msAgo: Math.max(0, now - link.lastDetach.at) }
         : null,
+    };
+  }
+
+  /**
+   * Archive an explicit list of finished tasks in one tool call with one
+   * receipt. Each task is archived on its own so one ineligible task (still
+   * running, already gone) never blocks the rest.
+   */
+  private async archiveTaskBatch(taskIds: readonly string[]): Promise<Record<string, unknown>> {
+    const archived: string[] = [];
+    const failed: Array<{ task_id: string; error: string }> = [];
+    for (const taskId of taskIds) {
+      try {
+        const task = await this.runTaskOperation(
+          () => this.deps.taskSupervisor.archiveTask!(this.ownerId!, taskId),
+          "Unable to archive that background task safely.",
+        );
+        archived.push(task.taskId);
+      } catch (error) {
+        failed.push({ task_id: taskId, error: errorToMessage(error).slice(0, 200) });
+      }
+    }
+    return {
+      spoken_response: archiveBatchSpokenSummary(archived.length, failed.length),
+      ok: failed.length === 0,
+      archived: archived.length,
+      task_ids: archived,
+      ...(failed.length ? { failed } : {}),
     };
   }
 

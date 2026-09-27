@@ -23,6 +23,8 @@ export interface TaskPruneResult {
 
 export interface TaskArchiveTerminalOptions {
   ownerId?: string;
+  /** Explicit owner request to clear finished tasks even when results are unread. */
+  includeUnread?: boolean;
 }
 
 export interface TaskArchiveTerminalResult {
@@ -51,7 +53,7 @@ export interface TaskStorePort {
   prune(options?: TaskPruneOptions): Promise<TaskPruneResult>;
   /** Move one terminal record out of the live document into the archive. */
   archive?(taskId: string): Promise<TaskRecord | undefined>;
-  /** Move every eligible terminal record into the archive, unread notifications kept. */
+  /** Move every eligible terminal record into the archive. */
   archiveTerminal?(options?: TaskArchiveTerminalOptions): Promise<TaskArchiveTerminalResult>;
   /** Move one archived record back into the live document. */
   restore?(taskId: string): Promise<TaskRecord | undefined>;

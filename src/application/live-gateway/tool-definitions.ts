@@ -160,16 +160,29 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   {
     name: "archive_background_task",
     description:
-      "Clear finished background tasks out of the inbox once the user knows their outcome. Only completed, failed, or cancelled tasks are eligible; queued or running work is never touched. Archiving (the default) moves the task to the private archive file and it disappears from lists; it stays recoverable offline by an operator. Use it when the user asks to clean up, clear, or tidy the task list, or after summarizing results they do not need anymore.",
+      "Clear finished background tasks out of the inbox. Only completed, failed, or cancelled tasks are eligible; queued or running work is never touched. Archiving moves the task to the private archive file and it disappears from lists; it stays recoverable offline by an operator. Preserve unread results on the first bulk sweep. If the user repeats archive all after hearing that unread results were skipped, use include_unread.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         task_id: TASK_ID_SCHEMA,
+        task_ids: {
+          type: "array",
+          items: TASK_ID_SCHEMA,
+          minItems: 1,
+          maxItems: 100,
+          description:
+            "Archive several specific finished tasks in one call. Use this (or all_finished) whenever more than one task is involved; never call the tool once per task.",
+        },
         all_finished: {
           type: "boolean",
           description:
             "Archive every finished task in this inbox instead of one. Tasks whose outcome has not been announced yet are kept and reported as skipped.",
+        },
+        include_unread: {
+          type: "boolean",
+          description:
+            "Only with all_finished: also archive finished tasks whose results are still unread. Use when the user repeats a clear archive-all request after being told unread results were skipped. The results stay in the private archive, but leave the inbox.",
         },
         delete: {
           type: "boolean",
@@ -349,7 +362,7 @@ const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
   get_background_task: "Get one task's exact status or retained result.",
   follow_up_background_task: "Start new durable work from one finished task.",
   stop_background_task: "Request cancellation of one exact task.",
-  archive_background_task: "Archive or permanently delete finished tasks to clear the inbox.",
+  archive_background_task: "Archive finished tasks in one call. Use all_finished for archive all; include_unread only if the user repeats that request after hearing unread results were skipped. Use task_ids for named tasks.",
   pause_voice_input: "Pause microphone input without stopping tasks or disconnecting.",
   set_client_audio: "Resume or pause the mic, or change interface sound effects, on explicit request.",
   watch_external_agent: "Watch one external herdr agent by host and pane; observation only.",

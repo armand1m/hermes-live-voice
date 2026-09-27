@@ -125,9 +125,9 @@ describe("HerdrExternalAgentAdapter", () => {
       },
     });
     await adapter.readRecentOutput("exodia", "w4:p1", 5_000);
-    // The 5,000-line request is clamped to the 80-line observation budget;
+    // The 5,000-line request is clamped to the 400-line inspection budget;
     // the local host still uses the absolute executable path.
-    expect(commands[0]).toEqual(["/home/armand1m/.local/bin/herdr", "agent", "read", "w4:p1", "--lines", "80", "--format", "text"]);
+    expect(commands[0]).toEqual(["/home/armand1m/.local/bin/herdr", "agent", "read", "w4:p1", "--lines", "400", "--format", "text"]);
     await expect(adapter.listAgents("mac-mini")).rejects.toThrow(/ssh: connect to host timed out/);
 
     const timing: CommandRunner = {

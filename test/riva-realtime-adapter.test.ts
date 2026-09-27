@@ -175,6 +175,52 @@ describe("Riva realtime bridge", () => {
     await session.close();
   });
 
+  it("speaks one counted receipt for a fan-out of identical tool calls", async () => {
+    let brainCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).endsWith("_sessions")) {
+        return new Response(JSON.stringify({ client_secret: null }), { status: 200 });
+      }
+      brainCalls += 1;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: null, tool_calls: Array.from({ length: 26 }, (_, index) => ({
+          id: `call_${index}`,
+          function: { name: "archive_background_task", arguments: JSON.stringify({ task_id: `task_${String(index).padStart(32, "0")}` }) },
+        })) } }],
+      }), { status: 200 });
+    });
+    const events: LiveModelEvent[] = [];
+    const session = await new RivaRealtimeAdapter({
+      asrUrl: "ws://127.0.0.1:19000/v1/realtime?intent=transcription",
+      ttsUrl: "ws://127.0.0.1:19001/v1/realtime?intent=synthesize",
+      brainUrl: "http://127.0.0.1:30000/v1/chat/completions",
+      brainModel: "qwen3.8-27b",
+      voice: "Magpie-Multilingual.EN-US.Jason",
+      wsKeepaliveMs: 0, brainMaxTokens: 2048, brainReasoningEffort: "off", echoGuard: false,
+    }).connect({ sessionId: "test", systemInstruction: "Help the user.", availableTools: ["archive_background_task"], callbacks: { onEvent: (event) => events.push(event) } });
+
+    await session.sendText("archive all of those");
+    await vi.waitFor(() => expect(events.filter((event) => event.type === "tool_call")).toHaveLength(26));
+    const calls = events.filter((event): event is Extract<LiveModelEvent, { type: "tool_call" }> => event.type === "tool_call");
+    for (const { call } of calls) {
+      await session.sendToolResponse(call, {
+        spoken_response: "Done — that task is archived and out of your inbox.",
+        ok: true,
+        task_id: call.args.task_id as string,
+        disposition: "archived",
+        status: "archived",
+      });
+    }
+    await vi.waitFor(() => expect(events.some((event) => event.type === "text" && event.speaker === "assistant")).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const spoken = events.filter((event): event is Extract<LiveModelEvent, { type: "text" }> =>
+      event.type === "text" && event.speaker === "assistant").map((event) => event.text);
+    expect(spoken).toEqual(["Done — all 26 tasks archived and out of your inbox."]);
+    // Every call had a receipt: the brain is not asked again.
+    expect(brainCalls).toBe(1);
+    await session.close();
+  });
+
   it("never speaks a queued receipt or notification after barge-in", async () => {
     let gateRelease: () => void = () => {};
     const gate = new Promise<void>((resolve) => { gateRelease = resolve; });

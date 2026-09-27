@@ -6,6 +6,7 @@ import { createDiagnosticsOverlay } from "./diagnostics.js";
 import { createSfx, loadAudioPrefs, saveAudioPrefs, resolveModeCue, DEFAULT_MASTER_VOLUME } from "./sfx.js";
 import { renderMarkdown } from "./markdown.js";
 import { createTaskNarrator } from "./task-narrator.js";
+import { createTaskInspector } from "./task-inspector.js";
 
 const state = document.querySelector("#state");
 const detail = document.querySelector("#detail");
@@ -567,6 +568,7 @@ function renderTaskLine() {
     return;
   }
   taskLine.hidden = false;
+  taskLine.dataset.taskId = (tasks.find((task) => task.state === "running") || tasks[0]).taskId;
   // Lead with work that is actually executing; queued and delegated tasks are
   // counted separately so a waiting task never reads as running.
   const first = tasks.find((task) => task.state === "running") || tasks[0];
@@ -743,6 +745,7 @@ function frame(now) {
       if (chip.hidden || chip.textContent !== packet.label) {
         chip.textContent = packet.label;
         chip.hidden = false;
+        chip.dataset.taskId = packet.id;
       }
       // Clamp into the viewport so labels stay readable beside the head on
       // any aspect ratio. The reserved width tracks the CSS chip max-width,
@@ -895,6 +898,79 @@ const taskNarrator = noTaskAi ? null : createTaskNarrator({
   endpoint: `${mountPath}/v1/task-narration`,
   getToken: () => token,
 });
+// Expanded live view of one task: Hermes' run trace beside the terminals of
+// the herdr agents it delegated to (GET /v1/task-trace, polled while open).
+const taskInspector = createTaskInspector({
+  endpoint: `${mountPath}/v1/task-trace`,
+  getToken: () => token,
+  renderMarkdown,
+});
+function inspectTask(taskId) {
+  if (!taskId) return;
+  const task = client.tasks.find((candidate) => candidate.taskId === taskId);
+  if (taskDrawer && !taskDrawer.hidden) setTaskOpen(false);
+  if (logDrawer && !logDrawer.hidden) setLogOpen(false);
+  taskInspector.open(taskId, task);
+}
+// Canvas entry points: the floating task chips, the task line, and the tool
+// packets drawn in the scene itself (hit-tested against their projections).
+for (const chip of [...toolChips, taskLine]) {
+  if (!chip) continue;
+  chip.setAttribute("role", "button");
+  chip.tabIndex = 0;
+  chip.title = "Inspect this task";
+  chip.addEventListener("click", () => inspectTask(chip.dataset.taskId));
+  chip.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      inspectTask(chip.dataset.taskId);
+    }
+  });
+}
+const PACKET_HIT_RADIUS_PX = 64;
+function packetAt(clientX, clientY) {
+  let best;
+  let bestDistance = PACKET_HIT_RADIUS_PX;
+  for (const packet of scene?.packets ?? []) {
+    if (packet.phase === "idle" || !packet.id || packet.screen[3] <= 0) continue;
+    const distance = Math.hypot(packet.screen[0] - clientX, packet.screen[1] - clientY);
+    if (distance < bestDistance) {
+      best = packet;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+canvas.addEventListener("click", (event) => {
+  const packet = packetAt(event.clientX, event.clientY);
+  if (packet) inspectTask(packet.id);
+});
+canvas.addEventListener("pointermove", (event) => {
+  canvas.classList.toggle("over-packet", Boolean(packetAt(event.clientX, event.clientY)));
+});
+
+// Task requests return a correlation id; settle on the client's matching
+// request.succeeded / request.failed event (or a deadline, since a dropped
+// connection clears pending requests without emitting either).
+const TASK_REQUEST_TIMEOUT_MS = 20_000;
+function awaitTaskRequest(requestId) {
+  return new Promise((resolve, reject) => {
+    const cleanups = [];
+    const settle = (fn, value) => {
+      for (const cleanup of cleanups) cleanup();
+      fn(value);
+    };
+    cleanups.push(client.on("request.succeeded", (event) => {
+      if (event.requestId === requestId) settle(resolve, event.response);
+    }));
+    cleanups.push(client.on("request.failed", (event) => {
+      if (event.requestId === requestId) settle(reject, new Error(event.error?.message || "The gateway rejected the task request."));
+    }));
+    const timer = setTimeout(() => settle(reject, new Error("The gateway did not answer the task request in time.")), TASK_REQUEST_TIMEOUT_MS);
+    cleanups.push(() => clearTimeout(timer));
+  });
+}
+
 // Narration only pays off on terminal records with real content to organize.
 function narratableTask(task) {
   return TASK_TERMINAL.has(task.state)
@@ -929,7 +1005,9 @@ taskToggle?.addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  if (logDrawer && !logDrawer.hidden) {
+  if (taskInspector.isOpen) {
+    taskInspector.close();
+  } else if (logDrawer && !logDrawer.hidden) {
     setLogOpen(false);
     logToggle.focus();
   } else if (taskDrawer && !taskDrawer.hidden) {
@@ -984,6 +1062,8 @@ function renderTaskEntry(task) {
   glyph.textContent = TASK_GLYPHS[task.state] ?? "·";
   const title = document.createElement("h3");
   title.textContent = task.title || `task …${task.taskId.slice(-4)}`;
+  title.title = "Inspect this task";
+  title.addEventListener("click", () => inspectTask(task.taskId));
   const stateLabel = document.createElement("span");
   stateLabel.className = "task-state";
   stateLabel.textContent = task.state;
@@ -1017,7 +1097,11 @@ function renderTaskEntry(task) {
       error.textContent = `${task.error.code}: ${task.error.message}`;
       entry.append(error);
     }
-    if (task.result?.summary) {
+    // The summary is usually the head of the output; once the output is
+    // here, showing both just repeats the same text twice.
+    const summaryRepeatsOutput = Boolean(task.result?.output
+      && task.result.output.trim().startsWith(task.result?.summary?.trim().replace(/…$/u, "") ?? ""));
+    if (task.result?.summary && !summaryRepeatsOutput) {
       const summary = document.createElement("p");
       summary.className = "task-summary";
       summary.textContent = task.result.summary;
@@ -1049,8 +1133,12 @@ function renderTaskEntry(task) {
       button.disabled = true;
       // stopTask throws synchronously when the state moved on since render.
       try {
-        client.stopTask(task.taskId).catch(showError);
+        awaitTaskRequest(client.stopTask(task.taskId)).catch((error) => {
+          button.disabled = false;
+          showError(error);
+        });
       } catch (error) {
+        button.disabled = false;
         showError(error);
       }
     }));
@@ -1062,16 +1150,22 @@ function renderTaskEntry(task) {
       button.disabled = true;
       taskOutputPending.add(task.taskId);
       try {
-        client.getTask(task.taskId)
+        awaitTaskRequest(client.getTask(task.taskId))
           .catch(showError)
-          .finally(() => taskOutputPending.delete(task.taskId));
+          .finally(() => {
+            taskOutputPending.delete(task.taskId);
+            // A failed fetch re-offers the button; a success already
+            // re-rendered the entry with its output.
+            if (taskDrawer && !taskDrawer.hidden) renderTaskLog();
+          });
       } catch (error) {
         taskOutputPending.delete(task.taskId);
         showError(error);
       }
     }));
   }
-  if (actions.children.length) entry.append(actions);
+  actions.append(taskActionButton(active ? "Inspect live" : "Inspect", "inspect", () => inspectTask(task.taskId)));
+  entry.append(actions);
   return entry;
 }
 

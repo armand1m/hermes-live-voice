@@ -56,6 +56,9 @@ export function nextTaskProgressAnnouncement(
     return undefined;
   }
   if (record.status !== "running") return undefined;
+  // The memory receipt already told the user saving is in progress. Do not
+  // narrate the internal task as a separate character starting work.
+  if (record.title.startsWith("Remember:")) return undefined;
   const title = spokenTitle(record);
 
   if (tracking.sawQueued && !tracking.startAnnounced && now - record.createdAt >= START_ANNOUNCE_MIN_WAIT_MS) {

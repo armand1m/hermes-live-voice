@@ -154,6 +154,6 @@ Gateway log lines to grep during incidents: `realtime provider attached`,
   it. Screenshots and a JSON evidence summary land in `/tmp/reconnect-drill/`.
 
   Note: a SIGKILLed gateway leaves a stale task-store lock
-  (`tasks-v1.json.lock/`); the drill clears it exactly like the documented
-  `hermes-live tasks unlock --confirm-no-gateway` runbook step before
-  relaunching.
+  (`tasks-v1.json.lock/`). A relaunch on the same host reclaims it by itself
+  because the owner PID is gone; the drill still clears it explicitly with
+  `hermes-live tasks unlock --confirm-no-gateway` before relaunching.

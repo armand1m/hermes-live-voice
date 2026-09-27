@@ -137,6 +137,57 @@ describe("FileTaskStore", () => {
     await expect(stat(lockDirectory)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("takes over a same-host lock whose owner process is gone, exactly once under a race", async () => {
+    const { directory } = await temporaryStoreDirectory();
+    const lockDirectory = join(directory, "tasks-v1.json.lock");
+    await mkdir(lockDirectory, { recursive: true, mode: 0o700 });
+    await writeFile(join(lockDirectory, "owner.json"), JSON.stringify({
+      schemaVersion: 1,
+      token: randomUUID(),
+      pid: 999_999,
+      hostname: hostname(),
+      acquiredAt: 1,
+    }), { mode: 0o600 });
+
+    const reclaimed: unknown[] = [];
+    const first = new FileTaskStore({ directory, onStaleLockReclaimed: (owner) => reclaimed.push(owner) });
+    const second = new FileTaskStore({ directory, onStaleLockReclaimed: (owner) => reclaimed.push(owner) });
+    const results = await Promise.allSettled([first.list(), second.list()]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.find((result) => result.status === "rejected"))
+      .toMatchObject({ reason: expect.any(TaskStoreLockedError) });
+    expect(reclaimed).toEqual([expect.objectContaining({ pid: 999_999, reason: "owner_process_exited" })]);
+    await first.close();
+    await second.close();
+    await expect(stat(lockDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("takes over a lock from an earlier boot even when its PID is now reused", async () => {
+    const bootId = await readFile("/proc/sys/kernel/random/boot_id", "utf8").then((value) => value.trim()).catch(() => "");
+    if (!bootId) return; // Boot ids are Linux-only; PID liveness covers the rest.
+    const { directory } = await temporaryStoreDirectory();
+    const lockDirectory = join(directory, "tasks-v1.json.lock");
+    await mkdir(lockDirectory, { recursive: true, mode: 0o700 });
+    await writeFile(join(lockDirectory, "owner.json"), JSON.stringify({
+      schemaVersion: 1,
+      token: randomUUID(),
+      // A live PID: after a reboot the old gateway's PID can belong to anything.
+      pid: process.pid,
+      hostname: hostname(),
+      acquiredAt: 1,
+      bootId: "00000000-0000-0000-0000-000000000000",
+    }), { mode: 0o600 });
+
+    const reclaimed: unknown[] = [];
+    const store = new FileTaskStore({ directory, onStaleLockReclaimed: (owner) => reclaimed.push(owner) });
+    await expect(store.list()).resolves.toEqual([]);
+    expect(reclaimed).toEqual([expect.objectContaining({ reason: "host_rebooted" })]);
+    // The new owner records this boot, so the next reboot is detectable too.
+    const owner = JSON.parse(await readFile(join(lockDirectory, "owner.json"), "utf8")) as { bootId?: string };
+    expect(owner.bootId).toBe(bootId);
+    await store.close();
+  });
+
   it("refuses to clear a lock held by a live same-host gateway", async () => {
     const { directory } = await temporaryStoreDirectory();
     const store = new FileTaskStore({ directory });

@@ -39,6 +39,7 @@ import {
   type TaskTransitionOptions,
 } from "../../domain/tasks/index.js";
 import type { HermesRunEvent } from "../../domain/protocol/server-protocol.js";
+import { RunTraceLog, type RunTraceEntry } from "./run-trace.js";
 
 const DEFAULT_MAX_CONCURRENT = 2;
 const DEFAULT_MAX_QUEUED = 32;
@@ -170,6 +171,8 @@ export class TaskSupervisor implements TaskSupervisorPort {
   /** Pending backoff sleeps, resolved immediately on close. */
   private readonly backoffWaiters = new Set<() => void>();
   private readonly abortController = new AbortController();
+  /** Inspection-only run trace (deltas, reasoning, tool results); never task state. */
+  private readonly runTraces = new RunTraceLog(() => this.now());
   private operationTail: Promise<void> = Promise.resolve();
   private initializePromise?: Promise<void>;
   private closePromise?: Promise<void>;
@@ -355,6 +358,12 @@ export class TaskSupervisor implements TaskSupervisorPort {
     return record?.ownerId === parsedOwnerId ? cloneTask(record) : undefined;
   }
 
+  /** The task's in-memory Hermes run trace, or undefined when the owner does not hold it. */
+  async runTrace(ownerId: string, taskId: string): Promise<RunTraceEntry[] | undefined> {
+    const record = await this.get(ownerId, taskId);
+    return record ? this.runTraces.snapshot(record.taskId) : undefined;
+  }
+
   async stop(ownerId: string, taskId: string, reason?: string): Promise<TaskRecord> {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
@@ -445,11 +454,8 @@ export class TaskSupervisor implements TaskSupervisorPort {
   }
 
   /**
-   * Explicit owner disposition of a delegated task (plan §C). Monitoring never
-   * closes delegated work on its own; after the owner has checked the external
-   * agent's result, this records the outcome they confirmed. The owner just
-   * heard the confirmation, so the terminal notice counts as announced while
-   * staying unread in the inbox.
+   * Explicit owner disposition of a delegated task. The owner has checked
+   * the external agent's result, so this records the outcome they confirmed.
    */
   async resolveDelegated(
     ownerId: string,
@@ -457,11 +463,25 @@ export class TaskSupervisor implements TaskSupervisorPort {
     outcome: "completed" | "failed",
     summary: string,
   ): Promise<TaskRecord> {
+    return this.resolveDelegatedWithSource(ownerId, taskId, outcome, summary, "its owner");
+  }
+
+  resolveVerifiedDelegated(ownerId: string, taskId: string, summary: string): Promise<TaskRecord> {
+    return this.resolveDelegatedWithSource(ownerId, taskId, "completed", summary, "independent review");
+  }
+
+  private async resolveDelegatedWithSource(
+    ownerId: string,
+    taskId: string,
+    outcome: "completed" | "failed",
+    summary: string,
+    source: "its owner" | "independent review",
+  ): Promise<TaskRecord> {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
     const parsedTaskId = TaskIdSchema.parse(taskId);
     const note = summary.trim() || (outcome === "completed"
-      ? "The owner confirmed the delegated work is done."
+      ? `Delegated work completed after confirmation by ${source}.`
       : "The owner confirmed the delegated work did not succeed.");
     const record = await this.mutatePersist(parsedTaskId, (current) => {
       if (current.ownerId !== parsedOwnerId) throw new TaskNotFoundError(parsedTaskId);
@@ -471,13 +491,14 @@ export class TaskSupervisor implements TaskSupervisorPort {
       const now = this.now();
       const resolved = transitionTask(current, outcome, {
         now,
-        summary: sanitizeTaskEventSummary(`Delegated work resolved by its owner: ${outcome}.`),
+        summary: sanitizeTaskEventSummary(`Delegated work resolved by ${source}: ${outcome}.`),
         ...(outcome === "completed" ? { output: sanitizeTaskOutput(note) } : { error: sanitizeTaskError(note) }),
       });
-      // One revision per store write: fold the "already heard" marker into the
-      // terminal transition itself, so no session ever sees the completed
-      // record as an unspoken notice and races to announce it.
-      return parseTaskRecord({ ...resolved, notification: { ...resolved.notification, announcedAt: resolved.updatedAt } });
+      // The owner heard a direct confirmation. An automatic review needs a
+      // terminal announcement, so leave that notification pending for playback.
+      return source === "its owner"
+        ? parseTaskRecord({ ...resolved, notification: { ...resolved.notification, announcedAt: resolved.updatedAt } })
+        : resolved;
     });
     this.pollSuppressed.delete(record.taskId);
     this.scheduleDrain();
@@ -517,12 +538,12 @@ export class TaskSupervisor implements TaskSupervisorPort {
     });
   }
 
-  async archiveTerminalTasks(ownerId: string): Promise<ArchivedTasksSummary> {
+  async archiveTerminalTasks(ownerId: string, includeUnread = false): Promise<ArchivedTasksSummary> {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
     return this.serialized(async () => {
       this.requireArchiveSupport();
-      const result = await this.store.archiveTerminal!({ ownerId: parsedOwnerId });
+      const result = await this.store.archiveTerminal!({ ownerId: parsedOwnerId, includeUnread });
       return {
         archived: result.archived,
         taskIds: result.taskIds,
@@ -1104,6 +1125,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
       await this.markUnknown(taskId, "Hermes sent an event for a different run.");
       throw new Error("Hermes run-event correlation mismatch.");
     }
+    this.runTraces.record(taskId, event);
     switch (event.event) {
       case "run.started":
       case "run.queued":

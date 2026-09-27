@@ -29,6 +29,9 @@ import { runUpgradeCommand, upgradeHelp } from "./cli/upgrade.js";
 import { printLocalVoiceHelp, runLocalVoiceCommand } from "./cli/local-voice.js";
 import type { PublicTaskSnapshot, ServerMessage } from "./domain/protocol/server-protocol.js";
 import type { ConversationSelection } from "./domain/protocol/client-protocol.js";
+
+/** Shutdown gives up well inside systemd's default 90 s stop timeout. */
+const SHUTDOWN_WATCHDOG_MS = 20_000;
 import { parseServerMessage as parseProtocolServerMessage } from "./domain/protocol/server-protocol.js";
 
 const logger = createLogger((process.env.HERMES_LIVE_LOG_LEVEL as any) ?? "info");
@@ -124,6 +127,19 @@ async function main(): Promise<void> {
         startupAbort.abort(new Error(`Hermes Live startup interrupted by ${signal}.`));
         return;
       }
+      // A shutdown that never settles would sit until the service manager
+      // SIGKILLs it (90 s under systemd), leaving no clue why. Give up well
+      // before that, recording what is still pending; the task-state lock it
+      // leaves behind is reclaimed automatically on the next start.
+      const watchdog = setTimeout(() => {
+        logger.error("hermes-live shutdown stalled; exiting", {
+          signal,
+          afterMs: SHUTDOWN_WATCHDOG_MS,
+          activeResources: process.getActiveResourcesInfo(),
+        });
+        process.exit(1);
+      }, SHUTDOWN_WATCHDOG_MS);
+      watchdog.unref();
       void server.close().then(
         () => process.exit(0),
         (error) => {

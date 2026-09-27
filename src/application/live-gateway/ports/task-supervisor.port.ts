@@ -1,3 +1,4 @@
+import type { RunTraceEntry } from "../../task-supervisor/run-trace.js";
 import type { TaskDelegation, TaskExecutionMode, TaskRecord, TaskWorkMode } from "../../../domain/tasks/index.js";
 
 export interface SubmitBackgroundTaskInput {
@@ -50,17 +51,21 @@ export interface TaskSupervisorPort {
   /** Every retained unread owner notification, independent of the recent-history limit. */
   listUnreadNotifications(ownerId: string): Promise<TaskRecord[]>;
   get(ownerId: string, taskId: string): Promise<TaskRecord | undefined>;
+  /** Inspection-only trace of the task's Hermes run (bounded, in-memory, redacted). */
+  runTrace?(ownerId: string, taskId: string): Promise<RunTraceEntry[] | undefined>;
   stop(ownerId: string, taskId: string, reason?: string): Promise<TaskRecord>;
   /** Enter the delegated phase after a verified external handoff (plan §C). */
   markDelegated(ownerId: string, taskId: string, summary?: string): Promise<TaskRecord>;
   /** Record the owner-confirmed outcome of a delegated task (explicit disposition). */
   resolveDelegated?(ownerId: string, taskId: string, outcome: "completed" | "failed", summary: string): Promise<TaskRecord>;
+  /** Close delegated work after an independent, read-only completion review. */
+  resolveVerifiedDelegated?(ownerId: string, taskId: string, summary: string): Promise<TaskRecord>;
   /** Append a verified external-work observation to a task's progress log. */
   noteExternalObservation(ownerId: string, taskId: string, summary: string): Promise<TaskRecord>;
   /** Move one finished owner task into the durable archive, out of the inbox. */
   archiveTask?(ownerId: string, taskId: string): Promise<TaskRecord>;
   /** Archive every finished owner task whose terminal notice is not unread. */
-  archiveTerminalTasks?(ownerId: string): Promise<ArchivedTasksSummary>;
+  archiveTerminalTasks?(ownerId: string, includeUnread?: boolean): Promise<ArchivedTasksSummary>;
   /** Permanently remove one finished owner task without keeping an archived copy. */
   deleteTask?(ownerId: string, taskId: string): Promise<TaskRecord>;
   acknowledgeNotification(ownerId: string, taskId: string): Promise<TaskRecord>;
