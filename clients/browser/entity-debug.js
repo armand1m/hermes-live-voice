@@ -46,6 +46,7 @@ const SPRING_KEYS = [
 
 /** Chip labels for the modes row, ending with the escape hatch to real events. */
 const MODE_CHIPS = [...Object.keys(PINNED_MODES), "success", "uncertain", "error", "live"];
+const EXPRESSION_CHIPS = ["curious", "excited", "frustrated", "motivated", "hyperfocused", "sleepy"];
 
 const now = () => (typeof performance !== "undefined" && performance.now)
   ? performance.now()
@@ -76,6 +77,7 @@ export function createDebugPanel(options = {}, visible = false) {
 
   const timers = new Set();
   const chips = new Map();
+  const expressionChips = new Map();
   const sliderRows = new Map();
 
   // The synthetic viseme state: one shared object mutated in place so the
@@ -214,7 +216,8 @@ export function createDebugPanel(options = {}, visible = false) {
     }
     const debug = controller ? controller.debug : null;
     if (name === "live") {
-      if (debug) { debug.active = false; debug.mode = null; debug.params = {}; }
+      if (debug) { debug.active = false; debug.mode = null; debug.expression = null; debug.params = {}; }
+      for (const chip of expressionChips.values()) chip.classList.remove("dev-btn-active");
       // Release any trackers the pins held so real events take over cleanly.
       if (wasPinned) setTrackers(false, false, false);
       syncSliders();
@@ -288,6 +291,23 @@ export function createDebugPanel(options = {}, visible = false) {
   }
   modesSection.append(modesRow);
 
+  const expressionsSection = el("div", "dev-section");
+  expressionsSection.append(el("div", "dev-title", "expressions"));
+  const expressionsRow = el("div", "dev-row");
+  for (const name of [...EXPRESSION_CHIPS, "auto"]) {
+    const chip = el("div", "dev-btn", name);
+    chip.addEventListener("click", () => {
+      const debug = controller?.debug;
+      if (!debug) return;
+      debug.expression = name === "auto" ? null : name;
+      debug.active = name !== "auto" || debug.mode !== null || Object.keys(debug.params).length > 0;
+      for (const [key, entry] of expressionChips) entry.classList.toggle("dev-btn-active", key === name && name !== "auto");
+    });
+    expressionChips.set(name, chip);
+    expressionsRow.append(chip);
+  }
+  expressionsSection.append(expressionsRow);
+
   const speechSection = el("div", "dev-section");
   speechSection.append(el("div", "dev-title", "speech"));
   const speechRow = el("div", "dev-row");
@@ -330,7 +350,7 @@ export function createDebugPanel(options = {}, visible = false) {
   }
 
   statsEl = el("div", "dev-stats", "");
-  root.append(modesSection, speechSection, springsSection, statsEl);
+  root.append(modesSection, expressionsSection, speechSection, springsSection, statsEl);
   host.append(root);
 
   // Always-rendered handle: the only entry point when the panel is hidden.
@@ -376,7 +396,7 @@ export function createDebugPanel(options = {}, visible = false) {
     }
     const modeText = (controller && controller.mode) || "--";
     const stateText = (controller && controller.canvasState) || "--";
-    statsEl.textContent = `fps ${fps ? fps.toFixed(0) : "--"} · draws ${drawText} · mode ${modeText} · state ${stateText}`;
+    statsEl.textContent = `fps ${fps ? fps.toFixed(0) : "--"} · draws ${drawText} · mode ${modeText} · face ${controller?.expressionName || "--"} · state ${stateText}`;
   }
 
   function frame(dt) {
@@ -405,6 +425,7 @@ export function createDebugPanel(options = {}, visible = false) {
     if (controller && controller.debug) {
       controller.debug.active = false;
       controller.debug.mode = null;
+      controller.debug.expression = null;
       controller.debug.params = {};
     }
     root.remove();

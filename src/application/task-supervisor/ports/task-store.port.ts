@@ -51,8 +51,8 @@ export interface TaskStorePort {
   /** Permanent removal. Implementations must refuse every non-terminal record. */
   delete(taskId: string): Promise<boolean>;
   prune(options?: TaskPruneOptions): Promise<TaskPruneResult>;
-  /** Move one terminal record out of the live document into the archive. */
-  archive?(taskId: string): Promise<TaskRecord | undefined>;
+  /** Move one eligible record out of the live document into the archive. */
+  archive?(taskId: string, options?: { allowInconsistent?: boolean }): Promise<TaskRecord | undefined>;
   /** Move every eligible terminal record into the archive. */
   archiveTerminal?(options?: TaskArchiveTerminalOptions): Promise<TaskArchiveTerminalResult>;
   /** Move one archived record back into the live document. */

@@ -238,7 +238,7 @@ export class FaceKitHead {
       + Math.sin(time * 9.1) * 0.004 * visual.speechActivity;
     const targetRX = -eyeGazeY * 0.16 - e.concern * 0.035 + nod;
     const targetRY = eyeGazeX * 0.26 + (still ? Math.sin(time * 0.22) * 0.03 : 0);
-    const targetRZ = e.tiltZ * 0.15
+    const targetRZ = e.tiltZ * 0.55
       + (visual.errorIntensity > 0.4 ? 0.02 * Math.sin(time * 41.0) * visual.errorIntensity : 0);
     const kh = 1 - Math.exp(-4.5 * dt);
     this.rotX += (targetRX - this.rotX) * kh;
@@ -269,14 +269,14 @@ export class FaceKitHead {
 
     // --- blendshape weights --------------------------------------------------
     const w = this.morphWeights;
-    w.jawOpen = clamp(mouth.jaw * 0.64 + mouth.energy * 0.05);
+    w.jawOpen = clamp(mouth.jaw * 0.64 + mouth.energy * 0.05 + e.jawRelax * 0.12);
     w.mouthFunnel = clamp(mouth.round * 0.42 + mouth.teeth * 0.26);
     w.mouthPucker = clamp(mouth.narrow * 0.38 + mouth.round * 0.42 + mouth.press * 0.16);
-    w.mouthSmile_L = w.mouthSmile_R = clamp(e.smile * 0.5 + mouth.wide * 0.14);
-    w.mouthFrown_L = w.mouthFrown_R = clamp(e.concern * 0.42);
-    w.eyeBlink_L = w.eyeBlink_R = clamp(blink + (1 - e.lidOpen) * 0.5 + e.squint * 0.22);
-    w.browInnerUp_L = w.browInnerUp_R = clamp(e.browRaise * 0.8);
-    w.browDown_L = w.browDown_R = clamp(e.browFurrow * 0.95);
+    w.mouthSmile_L = w.mouthSmile_R = clamp(e.smile * 1.2 + mouth.wide * 0.1);
+    w.mouthFrown_L = w.mouthFrown_R = clamp(e.concern * 1.0);
+    w.eyeBlink_L = w.eyeBlink_R = clamp(blink + (1 - e.lidOpen) * 0.84 + e.squint * 0.4);
+    w.browInnerUp_L = w.browInnerUp_R = clamp(e.browRaise * 1.1);
+    w.browDown_L = w.browDown_R = clamp(e.browFurrow * 1.15);
     this.pose.set(this.rest);
     for (const name in FACEKIT.morphs) {
       const weight = w[name] || 0;

@@ -787,6 +787,21 @@ describe("FileTaskStore", () => {
     await store.close();
   });
 
+  it("retains an explicitly admitted inconsistent record in the recoverable archive", async () => {
+    const { directory } = await temporaryStoreDirectory();
+    const store = new FileTaskStore({ directory });
+    const created = createTaskRecord({ ownerIdentity: "alice", input: "Missing run", now: 1 });
+    const running = transitionTask(transitionTask(created, "dispatching", { now: 2 }), "running", {
+      now: 3, runId: "run_missing_archive",
+    });
+    const missing = transitionTask(running, "unknown", { now: 4, upstreamRunMissing: true });
+    await store.put(missing);
+    await expect(store.archive(missing.taskId, { allowInconsistent: true })).resolves.toEqual(missing);
+    expect(await store.load(missing.taskId)).toBeUndefined();
+    expect(await store.listArchived()).toEqual([missing]);
+    await store.close();
+  });
+
   it("sweeps finished records while keeping unread notifications in the inbox", async () => {
     const { directory } = await temporaryStoreDirectory();
     const store = new FileTaskStore({ directory, now: () => 1_000 });

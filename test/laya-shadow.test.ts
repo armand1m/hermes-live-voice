@@ -58,7 +58,7 @@ describe("buildLayaState", () => {
   });
 
   it("asks mood and intents in LAYA's preset style, each set within the sidecar's 4-question limit", () => {
-    expect(Object.keys(LAYA_MOOD_QUESTIONS)).toEqual(["small_talk", "frustration", "mood"]);
+    expect(Object.keys(LAYA_MOOD_QUESTIONS)).toEqual(["small_talk", "frustration", "mood", "archive_request"]);
     expect(Object.keys(LAYA_INTENT_QUESTIONS)).toEqual(["new_work", "task_status", "recall", "remember"]);
     for (const question of Object.values(LAYA_SHADOW_QUESTIONS)) expect(question.instructions).toContain("`utterance`");
   });
@@ -439,7 +439,7 @@ const fakeLogger = (): Logger => ({
   error: () => undefined,
 });
 
-async function startShadowSession(config: AppConfig): Promise<{
+async function startShadowSession(config: AppConfig, taskSupervisor: TaskSupervisorPort = fakeSupervisor()): Promise<{
   session: LiveGatewaySession;
   client: FakeClientConnection;
   adapter: ScriptedLiveAdapter;
@@ -449,7 +449,7 @@ async function startShadowSession(config: AppConfig): Promise<{
   const session = new LiveGatewaySession(client, {
     config,
     hermes: fakeHermes(),
-    taskSupervisor: fakeSupervisor(),
+    taskSupervisor,
     liveModel: adapter,
     logger: fakeLogger(),
     ...(config.laya.baseUrl
@@ -489,9 +489,13 @@ describe("live gateway session shadow hooks", () => {
   it("logs answered turns and joins the brain's tool calls into rows", async () => {
     let requests = 0;
     const answers = { route: { type: "choice", choice: "answer_directly", confidence: 0.81 } };
-    const sidecar = await startSidecar((_body, send) => {
-      requests += 1;
-      send({ answers });
+    const sidecar = await startSidecar((body, send) => {
+      const { questions } = JSON.parse(body) as { questions: Record<string, unknown> };
+      if ("small_talk" in questions || "new_work" in questions) requests += 1;
+      const uxAnswers = "correction" in questions
+        ? { correction: { noul: 0.1 }, unmet_request: { noul: 0.1 }, confusion: { noul: 0.1 } }
+        : { expression: { choice: "neutral" } };
+      send({ answers: "small_talk" in questions || "new_work" in questions ? answers : uxAnswers });
     });
     openServers.push(sidecar.server);
     const logPath = join(sessionDirectory, "turns.jsonl");
@@ -526,7 +530,20 @@ describe("live gateway session shadow hooks", () => {
 
     const rows = (await readFile(logPath, "utf8")).split("\n").filter((line) => line.trim())
       .map((line) => JSON.parse(line) as Record<string, unknown>);
-    // Two turns × (mood call + intent call).
+    const uxPath = join(sessionDirectory, "ux.jsonl");
+    let uxRows: Array<Record<string, unknown>> = [];
+    for (let attempt = 0; attempt < 30; attempt++) {
+      uxRows = await readFile(uxPath, "utf8").then((text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)).catch(() => []);
+      if (uxRows.length === 3) break;
+      await sleep(20);
+    }
+    expect(uxRows.map((row) => row.kind)).toEqual(["repair", "expression", "repair"]);
+    expect(uxRows.every((row) => row.status === "answered")).toBe(true);
+    expect(JSON.parse(uxRows[2]!.state as string)).toMatchObject({
+      previous_user: "hey, quick one — what's up?",
+      previous_assistant: "Not much — ready when you are.",
+    });
+    // Routing remains two turns × (mood call + intent call).
     expect(requests).toBe(4);
     expect(rows).toHaveLength(2);
     expect(rows[0]!.brain).toMatchObject({ toolCalls: [], taskAccepted: null, turnHadSpeech: true });
@@ -536,6 +553,35 @@ describe("live gateway session shadow hooks", () => {
       toolCalls: [{ name: "start_background_task", executionMode: "exclusive" }],
       taskAccepted: true,
     });
+  });
+
+  it("observes public task updates once per changed summary without sending private task input", async () => {
+    const sidecar = await startSidecar((_body, send) => send({ answers: {
+      needs_attention: { noul: 0.1 }, meaningful_update: { noul: 0.2 }, time_sensitive: { noul: 0.1 },
+    } }));
+    openServers.push(sidecar.server);
+    let listener: ((record: ReturnType<typeof createTaskRecord>) => void) | undefined;
+    const supervisor = fakeSupervisor();
+    supervisor.subscribe = (_owner, onRecord) => { listener = onRecord; return () => undefined; };
+    const { session } = await startShadowSession(loadConfig({
+      HERMES_LIVE_PROVIDER: "mock", HERMES_LIVE_CONTEXT_DIGEST: "false",
+      HERMES_LIVE_LAYA_URL: sidecar.url, HERMES_LIVE_LAYA_TIMEOUT_MS: "2000",
+    }), supervisor);
+    const record = createTaskRecord({ ownerIdentity: "owner_test", input: "PRIVATE TASK INSTRUCTIONS", title: "Check deployment" });
+    listener!(record);
+    listener!(record);
+    const uxPath = join(sessionDirectory, "ux.jsonl");
+    let rows: Array<Record<string, unknown>> = [];
+    for (let attempt = 0; attempt < 30; attempt++) {
+      rows = await readFile(uxPath, "utf8").then((text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line))).catch(() => []);
+      if (rows.length) break;
+      await sleep(20);
+    }
+    await session.close();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "task_triage", status: "answered" });
+    expect(rows[0]!.state).not.toContain("PRIVATE TASK INSTRUCTIONS");
+    expect(JSON.parse(rows[0]!.state as string).task_update).toMatchObject({ taskId: record.taskId, title: "Check deployment", state: "queued" });
   });
 
   it("keeps the user's latest mood and, with steering on, hints the brain on the next turn", async () => {

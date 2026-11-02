@@ -73,7 +73,7 @@ const TASK_STOP_RESPONSE_TYPES = new Set([
   "task.unknown",
 ]);
 const OPEN = 1;
-export const HERMES_LIVE_PROTOCOL_VERSION = 11;
+export const HERMES_LIVE_PROTOCOL_VERSION = 12;
 
 const KNOWN_SERVER_MESSAGE_TYPES = new Set([
   "session.ready",
@@ -89,6 +89,7 @@ const KNOWN_SERVER_MESSAGE_TYPES = new Set([
   "response.cancelled",
   "response.failed",
   "task.snapshot",
+  "task.removed",
   "task.accepted",
   "task.started",
   "task.progress",
@@ -174,6 +175,7 @@ export class HermesLiveClient {
     this.sessionStartRequestId = undefined;
     this.reconnectSnapshotPending = false;
     this.taskMap = new Map();
+    this.removedTaskIds = new Set();
     this.taskLifecycleSequenceMap = new Map();
     this.taskLifecycleRevisionMap = new Map();
     this.unreadNotificationMap = new Map();
@@ -669,11 +671,15 @@ export class HermesLiveClient {
             : { mode: "resume", sessionId: message.conversation.sessionId };
         }
         this.reconnectSnapshotPending = true;
+        this.removedTaskIds.clear();
         this.setState("ready");
         this.updateSnapshot({ session: message, lastError: undefined });
         break;
       case "task.snapshot":
         applied = this.acceptTaskSnapshot(message);
+        break;
+      case "task.removed":
+        this.acceptTaskRemoval(message);
         break;
       case "session.error":
         if (
@@ -739,6 +745,7 @@ export class HermesLiveClient {
     }
 
     for (const task of message.tasks) {
+      if (this.removedTaskIds.has(task.taskId)) continue;
       const existing = this.taskMap.get(task.taskId);
       const lifecycleSequence = this.taskLifecycleSequenceMap.get(task.taskId) ?? existing?.sequence ?? 0;
       if (existing && task.sequence < existing.sequence && task.sequence <= lifecycleSequence) {
@@ -795,7 +802,24 @@ export class HermesLiveClient {
     return true;
   }
 
+  acceptTaskRemoval(message) {
+    this.taskMap.delete(message.taskId);
+    this.taskLifecycleSequenceMap.delete(message.taskId);
+    this.taskLifecycleRevisionMap.delete(message.taskId);
+    this.notificationRevisionMap.delete(message.taskId);
+    for (const [key, notification] of this.unreadNotificationMap) {
+      if (notification.taskId === message.taskId) this.unreadNotificationMap.delete(key);
+    }
+    this.removedTaskIds.add(message.taskId);
+    while (this.removedTaskIds.size > MAX_RETAINED_TASKS) {
+      this.removedTaskIds.delete(this.removedTaskIds.values().next().value);
+    }
+    this.syncTaskSnapshot();
+    this.emitter.emit("notifications.changed", this.snapshot.unreadNotifications);
+  }
+
   acceptTaskEvent(message) {
+    if (this.removedTaskIds.has(message.taskId)) return false;
     const existing = this.taskMap.get(message.taskId);
     const eventFingerprint = taskEventFingerprint(message);
     const notificationRevision = message.type === "task.notification"
@@ -1929,6 +1953,11 @@ export function validateServerMessage(value) {
       requireBoolean(message, "truncated");
       break;
     }
+    case "task.removed":
+      requireOnlyKeys(message, ["type", "taskId", "disposition"]);
+      requireOpaqueId(message, "taskId", 256);
+      requireEnum(message, "disposition", ["archived", "deleted"]);
+      break;
     case "task.accepted":
       requireOnlyKeys(message, ["type", "sequence", "taskId", "occurredAt", "requestId", "state", "title", "kind", "parentTaskId", "rootTaskId"]);
       validateTaskEventBase(message);

@@ -25,6 +25,7 @@ export interface FollowUpBackgroundTaskInput {
 }
 
 export type TaskRecordListener = (record: TaskRecord) => void;
+export type TaskRemovalListener = (taskId: string, disposition: "archived" | "deleted") => void;
 
 export interface TaskNotificationAnnouncementClaim {
   /** True only for the caller holding the gateway-local announcement lease. */
@@ -62,8 +63,8 @@ export interface TaskSupervisorPort {
   resolveVerifiedDelegated?(ownerId: string, taskId: string, summary: string): Promise<TaskRecord>;
   /** Append a verified external-work observation to a task's progress log. */
   noteExternalObservation(ownerId: string, taskId: string, summary: string): Promise<TaskRecord>;
-  /** Move one finished owner task into the durable archive, out of the inbox. */
-  archiveTask?(ownerId: string, taskId: string): Promise<TaskRecord>;
+  /** Move one finished or verified missing owner task into the durable archive. */
+  archiveTask?(ownerId: string, taskId: string, options?: { verifiedMissingExternal?: boolean }): Promise<TaskRecord>;
   /** Archive every finished owner task whose terminal notice is not unread. */
   archiveTerminalTasks?(ownerId: string, includeUnread?: boolean): Promise<ArchivedTasksSummary>;
   /** Permanently remove one finished owner task without keeping an archived copy. */
@@ -79,5 +80,5 @@ export interface TaskSupervisorPort {
   completeNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string): Promise<TaskRecord>;
   /** Release an uncompleted gateway-local claim so another live session can retry it. */
   releaseNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string): void;
-  subscribe(ownerId: string, listener: TaskRecordListener): () => void;
+  subscribe(ownerId: string, listener: TaskRecordListener, onRemoved?: TaskRemovalListener): () => void;
 }

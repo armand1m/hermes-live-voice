@@ -69,7 +69,9 @@ Voice tasks carry a work mode.
 
 The gateway then launches the agent through herdr (labeled workspace, agent start, brief), verifies it, registers a watch linked to the task, and moves the task into the delegated phase. The Hermes run ends within seconds. From then on the gateway monitors the agent and speaks meaningful state changes. It does not speak routine quiet-period check-ins. When the agent reports done, a separate Hermes run attempts independent read-only checks against the original request and acceptance criteria. If it records a verified result, the gateway closes the delegated task and announces the outcome. Otherwise the task stays open with a specific review note. The user can still confirm an outcome with `resolve_delegated_task`.
 
-An `archive all` request uses one bulk call and one spoken count. The first sweep keeps finished tasks with unread results in the inbox. If the owner repeats the request after hearing that those results were skipped, `include_unread` clears them too; the records remain in the private archive.
+An `archive all` request uses one bulk call and one spoken count. The first sweep keeps finished tasks with unread results in the inbox. If the owner repeats the request after hearing that those results were skipped, `include_unread` clears them too; the records remain in the private archive. Named archive requests can also clear an `unknown` task whose Hermes run is confirmed missing, or a `delegated` task whose linked agent is freshly verified absent. The gateway stops that watch before archiving. Active or unverified work stays in the inbox. LAYA logs an `archive_request` shadow signal for measuring archive intent; it never overrides these state checks.
+
+Protocol v12 broadcasts `task.removed` after a durable archive or deletion. Every connected tab for that owner drops the task and its unread notice immediately, which updates the canvas and task log without a page refresh. Older protocol clients retain their existing behavior until they reconnect.
 
 **`quick`.** A short read-only lookup that Hermes answers itself, without starting agents.
 

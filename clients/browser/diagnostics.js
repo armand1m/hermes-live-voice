@@ -116,6 +116,12 @@ export function formatUserMood(mood) {
   return age > MOOD_FRESH_MS ? `(${line})` : line;
 }
 
+/** Reject another session's reading, including a reply to an old poll after reconnect. */
+export function sessionUserMood(metrics, requestedSessionId, activeSessionId) {
+  return requestedSessionId && requestedSessionId === activeSessionId
+    && requestedSessionId === metrics?.userMoodSessionId ? metrics.userMood : null;
+}
+
 export function computeVerdict(input) {
   const t = VERDICT_THRESHOLDS;
   const cores = input.cores && input.cores > 0 ? input.cores : 1;
@@ -333,11 +339,18 @@ export function createDiagnosticsOverlay(options = {}) {
       const headers = { accept: "application/json" };
       const token = getToken();
       if (token) headers.authorization = `Bearer ${token}`;
-      const response = await fetch(metricsUrl, { headers, cache: "no-store" });
+      const sessionId = options.getSessionId?.();
+      const requestUrl = sessionId
+        ? `${metricsUrl}${metricsUrl.includes("?") ? "&" : "?"}sessionId=${encodeURIComponent(sessionId)}`
+        : metricsUrl;
+      const response = await fetch(requestUrl, { headers, cache: "no-store" });
       if (!response.ok) throw new Error(`metrics ${response.status}`);
       server = await response.json();
       serverAt = Date.now();
       serverFailures = 0;
+      if (typeof options.onUserMood === "function") {
+        options.onUserMood(sessionUserMood(server, sessionId, options.getSessionId?.()));
+      }
     } catch {
       serverFailures += 1;
       if (serverFailures >= 3) server = null;

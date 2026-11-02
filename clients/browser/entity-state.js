@@ -358,6 +358,11 @@ export const EXPRESSIONS = {
   neutral:     { browRaise: 0.08, browFurrow: 0,    lidOpen: 0.72, squint: 0.06, smile: 0.04, concern: 0,    tiltZ: 0,     jawRelax: 0.15 },
   attentive:   { browRaise: 0.38, browFurrow: 0.08, lidOpen: 0.96, squint: 0,    smile: 0.06, concern: 0,    tiltZ: 0.02,  jawRelax: 0.1 },
   curious:     { browRaise: 0.62, browFurrow: 0,    lidOpen: 0.9,  squint: 0,    smile: 0.14, concern: 0,    tiltZ: 0.16,  jawRelax: 0.22 },
+  excited:     { browRaise: 0.86, browFurrow: 0,    lidOpen: 1,    squint: 0,    smile: 0.96, concern: 0,    tiltZ: 0.13,  jawRelax: 0.48 },
+  frustrated:  { browRaise: 0,    browFurrow: 0.9,  lidOpen: 0.48, squint: 0.42, smile: 0,    concern: 0.7,  tiltZ: -0.12, jawRelax: 0.08 },
+  motivated:   { browRaise: 0.52, browFurrow: 0.12, lidOpen: 0.94, squint: 0.02, smile: 0.42, concern: 0,    tiltZ: 0.07,  jawRelax: 0.2 },
+  hyperfocused:{ browRaise: 0.06, browFurrow: 0.72, lidOpen: 0.47, squint: 0.3,  smile: 0,    concern: 0,    tiltZ: -0.08, jawRelax: 0.04 },
+  sleepy:      { browRaise: 0,    browFurrow: 0,    lidOpen: 0.12, squint: 0.62, smile: 0,    concern: 0,    tiltZ: -0.11, jawRelax: 0.24 },
   processing:  { browRaise: 0.18, browFurrow: 0.5,  lidOpen: 0.55, squint: 0.14, smile: 0,    concern: 0.04, tiltZ: -0.06, jawRelax: 0.1 },
   speaking:    { browRaise: 0.26, browFurrow: 0.06, lidOpen: 0.88, squint: 0.04, smile: 0.18, concern: 0,    tiltZ: 0.03,  jawRelax: 0.55 },
   amused:      { browRaise: 0.46, browFurrow: 0,    lidOpen: 0.78, squint: 0.3,  smile: 0.72, concern: 0,    tiltZ: 0.1,   jawRelax: 0.4 },
@@ -406,6 +411,8 @@ export class AgentStateController {
     this.lastPlaybackActive = -1e9;
     this.thinkingSince = 0;
     this.errorSince = -1e9;
+    this.lastActivityAt = 0;
+    this.userMood = null;
 
     // Continuous visual parameters, all 0..1 unless noted.
     this.springs = {
@@ -442,6 +449,7 @@ export class AgentStateController {
       });
     }
     this.expressionBase = EXPRESSIONS.neutral;
+    this.expressionName = "neutral";
     this.pulse = null;
     this.pulseAmount = 0;
     this.pulseRemaining = 0;
@@ -466,7 +474,7 @@ export class AgentStateController {
     this.latency = { perceive: null, respond: null };
 
     // Dev playground overrides (mode pinning + parameter clamps).
-    this.debug = { active: false, mode: null, params: {} };
+    this.debug = { active: false, mode: null, expression: null, params: {} };
 
     // Optional semantic-cue observer (e.g. voice.js routes these to the
     // interface-sound module). The controller stays audio-unaware: it only
@@ -520,6 +528,7 @@ export class AgentStateController {
   }
 
   userSpeechStarted() {
+    this.lastActivityAt = this.time;
     this.listeningActive = true;
     this.thinkingActive = false;
     this.springs.capture.snap(0);
@@ -553,6 +562,7 @@ export class AgentStateController {
   }
 
   responseStarted() {
+    this.lastActivityAt = this.time;
     this.thinkingActive = true;
     this.thinkingSince = this.time;
     this.springs.thinkingIntensity.set(0.85);
@@ -563,8 +573,8 @@ export class AgentStateController {
 
   responseActivity() {
     // Any token/progress-ish event: keep computation visibly alive.
+    if (!this.thinkingActive) this.thinkingSince = this.time;
     this.thinkingActive = true;
-    this.thinkingSince = this.time;
     this.springs.thinkingIntensity.set(Math.max(0.7, this.springs.thinkingIntensity.target));
   }
 
@@ -578,6 +588,7 @@ export class AgentStateController {
   }
 
   ttsStarted() {
+    this.lastActivityAt = this.time;
     this.speakingActive = true;
     this.thinkingActive = false;
     this.lastTtsFrame = this.time;
@@ -598,6 +609,7 @@ export class AgentStateController {
   }
 
   toolStarted() {
+    this.lastActivityAt = this.time;
     // Transient spike: the sustained signal is workIntensity, which stays up
     // for the whole run; toolActivity itself only flashes on fresh activity.
     this.springs.toolActivity.snap(1);
@@ -626,7 +638,7 @@ export class AgentStateController {
   }
 
   taskTerminal(kind) {
-    if (kind === "completed") this.pulseExpression("satisfied", 2.4);
+    if (kind === "completed") this.pulseExpression("excited", 4);
     else if (kind === "failed" || kind === "unknown") this.pulseExpression("uncertain", 2.6);
   }
 
@@ -650,9 +662,24 @@ export class AgentStateController {
     if (!pose) return;
     if (typeof this.onCue === "function") this.onCue(`expression:${name}`);
     this.pulse = pose;
+    this.pulseName = name;
     this.pulseDuration = duration;
     this.pulseRemaining = duration;
     this.pulseAmount = 0;
+  }
+
+  /** LAYA describes the user's tone; keep it separate from the assistant's state. */
+  observeUserMood(mood) {
+    if (!mood || typeof mood.mood !== "string" || !Number.isFinite(mood.ageMs)
+      || mood.ageMs < 0 || mood.ageMs > 180_000) {
+      this.userMood = null;
+      return;
+    }
+    this.userMood = {
+      name: mood.mood,
+      frustration: Number.isFinite(mood.frustration) ? mood.frustration : 0,
+      until: this.time + Math.max(0, 180 - mood.ageMs / 1000),
+    };
   }
 
   // ------------------------------------------------------------------
@@ -741,16 +768,24 @@ export class AgentStateController {
 
     // --- expression blend ------------------------------------------
     const errorActive = t - this.errorSince <= 1.6 || s.errorIntensity.value > 0.2;
-    let base;
-    if (errorActive) base = EXPRESSIONS.error;
-    else if (speaking) base = EXPRESSIONS.speaking;
-    else if (listening) base = EXPRESSIONS.attentive;
-    else if (thinking) base = t - this.thinkingSince > 14 ? EXPRESSIONS.uncertain : EXPRESSIONS.processing;
-    else if (tool) base = EXPRESSIONS.processing;
-    else if (this.connection !== "ready") base = EXPRESSIONS.neutral;
-    else if (this.springs.energy.value > 0.24) base = EXPRESSIONS.curious;
-    else base = EXPRESSIONS.neutral;
+    let expressionName;
+    if (errorActive) expressionName = "error";
+    else if (this.debug.active && EXPRESSIONS[this.debug.expression]) expressionName = this.debug.expression;
+    else if (speaking) {
+      const userTone = this.userMood && t < this.userMood.until ? this.userMood.name : null;
+      expressionName = (this.userMood?.frustration >= 1.5 || ["frustrated", "stressed", "confused"].includes(userTone)) ? "concerned"
+        : userTone === "happy" ? "motivated" : "speaking";
+    } else if (listening) expressionName = "attentive";
+    else if (thinking) expressionName = t - this.thinkingSince > 14 ? "uncertain"
+      : t - this.thinkingSince > 1.5 ? "hyperfocused" : "processing";
+    else if (tool || this.taskWaiting) expressionName = "motivated";
+    else if (this.connection !== "ready") expressionName = "neutral";
+    else if (t - this.lastActivityAt > 90) expressionName = "sleepy";
+    else if (t - this.lastActivityAt > 2 || this.springs.energy.value > 0.24) expressionName = "curious";
+    else expressionName = "neutral";
+    const base = EXPRESSIONS[expressionName];
     this.expressionBase = base;
+    this.expressionName = expressionName;
 
     if (this.pulseRemaining > 0) {
       this.pulseRemaining -= dt;
@@ -764,7 +799,10 @@ export class AgentStateController {
     }
     // Errors are safety-significant and temporarily supersede contextual
     // expression pulses; the pulse timer may continue and resume afterward.
-    if (this.pulse && !errorActive) blendExpression(this.expression, base, this.pulse, this.pulseAmount);
+    if (this.pulse && !errorActive) {
+      blendExpression(this.expression, base, this.pulse, this.pulseAmount);
+      if (this.pulseAmount > 0.5) this.expressionName = this.pulseName;
+    }
     else for (const key of EXPRESSION_KEYS) this.expression[key] = base[key];
 
     // --- integrate springs -----------------------------------------
@@ -807,6 +845,7 @@ export class AgentStateController {
     const s = this.springs;
     const v = this.visual || (this.visual = {});
     v.mode = this.mode;
+    v.expressionName = this.expressionName;
     v.connection = this.connection;
     v.microphone = this.microphone;
     v.canvasState = this.canvasState;

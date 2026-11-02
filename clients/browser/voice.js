@@ -121,6 +121,8 @@ if (!noDiagnostics) {
     metricsUrl: `${mountPath}/v1/metrics`,
     getToken: () => token,
     getFps: () => fps,
+    getSessionId: () => client.session?.sessionId,
+    onUserMood: (mood) => controller.observeUserMood(mood),
   });
   window.addEventListener("pagehide", () => diagnostics.dispose(), { once: true });
 }
@@ -308,6 +310,7 @@ client.on("session.demoted", () => {
   void audio.stopMicrophone({ endTurn: false }).catch(() => undefined);
 });
 client.on("session.ready", () => {
+  controller.observeUserMood(null);
   takeoverButton.hidden = true;
 });
 takeoverButton.addEventListener("click", () => {
@@ -412,6 +415,17 @@ audio.on("playback", (event) => {
 const logTranscript = document.querySelector("#log-transcript");
 let current;
 let currentLog;
+let assistantCue = null;
+function replyExpressionCue(text, final) {
+  if (/\b(?:i am|i'm|i feel) frustrated\b/i.test(text)) return ["frustrated", 3.6];
+  if (/\b(sorry|unfortunately|failed|unable)\b/i.test(text)) return ["concerned", 3.8];
+  if (/\b(great|excellent|exciting|wonderful)\b/i.test(text)) return ["excited", 3.6];
+  if (/\b(done|completed|fixed|successfully|glad)\b/i.test(text)) return ["satisfied", 3.4];
+  if (/\b(let's|i'll|i am going to)\b/i.test(text)) return ["motivated", 3.4];
+  if (/\b(uncertain|not sure|might|perhaps)\b/i.test(text)) return ["uncertain", 3.4];
+  if (final && text.trim().endsWith("?")) return ["curious", 3.2];
+  return null;
+}
 client.on("transcript.delta", (event) => {
   if (!current || current.dataset.speaker !== event.speaker || current.dataset.final === "true") {
     current = document.createElement("p");
@@ -428,6 +442,7 @@ client.on("transcript.delta", (event) => {
     agentLine.textContent = "";
     // A new utterance invalidates any queued lipsync articulation.
     textVisemes.reset();
+    assistantCue = null;
   }
   // Final provider transcripts are authoritative, not an additional delta.
   current.textContent = event.final ? event.text : current.textContent + event.text;
@@ -436,11 +451,12 @@ client.on("transcript.delta", (event) => {
   currentLog.textContent = current.textContent;
   currentLog.dataset.final = current.dataset.final;
   // Textual cues add expression, without claiming to measure emotion.
-  if (event.final && event.speaker === "assistant") {
-    if (/\b(sorry|unfortunately|failed|unable)\b/i.test(event.text)) controller.pulseExpression("concerned", 2.8);
-    else if (/\b(done|completed|fixed|successfully|glad)\b/i.test(event.text)) controller.pulseExpression("satisfied", 2.4);
-    else if (/\b(uncertain|not sure|might|perhaps)\b/i.test(event.text)) controller.pulseExpression("uncertain", 2.4);
-    else if (event.text.trim().endsWith("?")) controller.pulseExpression("curious", 2.0);
+  if (event.speaker === "assistant") {
+    const cue = replyExpressionCue(current.textContent, event.final);
+    if (cue && cue[0] !== assistantCue) {
+      controller.pulseExpression(cue[0], cue[1]);
+      assistantCue = cue[0];
+    }
   }
   document.querySelector("#log-empty")?.setAttribute("hidden", "");
   const count = document.querySelector("#log-count");
@@ -548,6 +564,10 @@ client.on("task.updated", ({ task, message }) => {
   else if (type === "task.unknown") addTaskRow(`? ${toolLabel(task, message)} — unknown`);
   renderTaskLine();
   syncStatusDetail();
+});
+
+client.on("task.removed", ({ taskId }) => {
+  scene?.toolPacketEnd(taskId, true);
 });
 
 client.on("tasks.changed", ({ activeTasks }) => {
@@ -712,6 +732,7 @@ function frame(now) {
     lastCanvasState = visual.canvasState;
     canvas.dataset.state = lastCanvasState;
   }
+  if (canvas.dataset.expression !== visual.expressionName) canvas.dataset.expression = visual.expressionName;
   if (visual.mode !== lastBodyMode) {
     const previousMode = lastBodyMode;
     lastBodyMode = visual.mode;

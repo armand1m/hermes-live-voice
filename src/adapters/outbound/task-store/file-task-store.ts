@@ -405,13 +405,13 @@ export class FileTaskStore implements TaskStorePort {
     });
   }
 
-  archive(taskId: string): Promise<TaskRecord | undefined> {
+  archive(taskId: string, options: { allowInconsistent?: boolean } = {}): Promise<TaskRecord | undefined> {
     const id = TaskIdSchema.parse(taskId);
     return this.serialized(async () => {
       await this.ensureLoaded();
       const record = this.records!.get(id);
       if (!record) return undefined;
-      if (!isTaskTerminal(record.status)) {
+      if (!isTaskTerminal(record.status) && !options.allowInconsistent) {
         throw new TaskStoreConflictError(
           `Only terminal tasks can be archived: ${id} is ${record.status}.`,
         );

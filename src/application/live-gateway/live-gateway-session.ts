@@ -247,6 +247,7 @@ export class LiveGatewaySession {
   private conversationOperation: Promise<void> = Promise.resolve();
   private unsubscribeTasks?: () => void;
   private readonly pendingTaskRecords = new Map<string, TaskRecord>();
+  private readonly pendingTaskRemovals = new Map<string, "archived" | "deleted">();
   private readonly pendingNotifications = new Map<string, TaskRecord>();
   /** External-work announcements (plan §D) riding the same speech flush. */
   private pendingExternalAnnouncements: ExternalAnnouncement[] = [];
@@ -309,6 +310,8 @@ export class LiveGatewaySession {
   // nothing here may gate, rewrite, or delay a reply, task, or speech path.
   /** The user's latest mood as LAYA read it (diagnostics + optional brain hint). */
   private layaMood?: LayaMood;
+  private layaPreviousUser = "";
+  private layaPreviousAssistant = "";
   private shadowTurnToolResults: Array<{ name: string; executionMode?: string; ok: boolean }> = [];
   private shadowTurnTaskAccepted: boolean | null = null;
   private lastTurnHadSpeech = true;
@@ -367,7 +370,11 @@ export class LiveGatewaySession {
       this.sessionKey = makeSessionKey(this.deps.config.server.sessionPrefix, this.profileId, this.userLabel);
       this.deps.voiceArbiter?.claim(this.sessionKey, this);
       this.ownerId = this.deps.taskSupervisor.registerOwner(this.sessionKey, this.sessionKey);
-      unsubscribe = this.deps.taskSupervisor.subscribe(this.ownerId, (record) => this.receiveTaskRecord(record));
+      unsubscribe = this.deps.taskSupervisor.subscribe(
+        this.ownerId,
+        (record) => this.receiveTaskRecord(record),
+        (taskId, disposition) => this.receiveTaskRemoval(taskId, disposition),
+      );
       this.unsubscribeTasks = unsubscribe;
 
       if (this.deps.config.filler.enabled) {
@@ -698,6 +705,8 @@ export class LiveGatewaySession {
         if (record.sequence > (initialTaskSequences.get(record.taskId) ?? 0)) this.dispatchTaskRecord(record);
       }
       this.pendingTaskRecords.clear();
+      for (const [taskId, disposition] of this.pendingTaskRemovals) this.sendTaskRemoval(taskId, disposition);
+      this.pendingTaskRemovals.clear();
       for (const event of providerEvents) this.dispatchLiveModelEvent(event);
       this.scheduleNotificationFlush();
     } catch (error) {
@@ -1722,7 +1731,7 @@ export class LiveGatewaySession {
           return this.runTaskOperation(
             () => permanent
               ? supervisor.deleteTask!(this.ownerId!, taskId)
-              : supervisor.archiveTask!(this.ownerId!, taskId),
+              : this.archiveNamedTask(taskId),
             "Unable to clean up that background task safely.",
           ).then((task) => {
             if (permanent) this.deps.knowledge?.forgetTask(task.taskId);
@@ -2501,6 +2510,8 @@ export class LiveGatewaySession {
         if (this.lastTurnHadSpeech) this.noteLayaShadowTurn(event.text);
       } else if (event.final && event.speaker !== "system") {
         this.reflectionTranscript.add("assistant", event.text);
+        this.deps.layaShadow?.noteUx(this.id, "expression", { assistant_reply: event.text });
+        this.layaPreviousAssistant = event.text.slice(0, 1500);
       }
       this.send({
         type: "transcript.delta",
@@ -2604,6 +2615,8 @@ export class LiveGatewaySession {
           if (!this.closing) this.layaMood = mood;
         },
       });
+      shadow.noteUx(this.id, "repair", { utterance, previous_user: this.layaPreviousUser, previous_assistant: this.layaPreviousAssistant });
+      this.layaPreviousUser = utterance.slice(0, 900);
     }
   }
 
@@ -2627,6 +2640,10 @@ export class LiveGatewaySession {
   }
 
   /** Latest LAYA mood reading for diagnostics, with its age. */
+  metricsSessionId(): string {
+    return this.id;
+  }
+
   layaMoodSnapshot(now = Date.now()): (LayaMood & { ageMs: number }) | undefined {
     return this.layaMood ? { ...this.layaMood, ageMs: Math.max(0, now - this.layaMood.at) } : undefined;
   }
@@ -2657,12 +2674,36 @@ export class LiveGatewaySession {
     this.dispatchTaskRecord(record);
   }
 
+  private receiveTaskRemoval(taskId: string, disposition: "archived" | "deleted"): void {
+    if (this.closing) return;
+    this.pendingTaskRecords.delete(taskId);
+    this.pendingNotifications.delete(taskId);
+    this.notificationDeliveryAttempts.delete(taskId);
+    this.taskProgress.delete(taskId);
+    this.speechTiming.forgetAnnouncement(taskId);
+    if (!this.readySent) {
+      this.pendingTaskRemovals.set(taskId, disposition);
+      return;
+    }
+    this.sendTaskRemoval(taskId, disposition);
+  }
+
+  private sendTaskRemoval(taskId: string, disposition: "archived" | "deleted"): void {
+    if (this.protocolVersion >= 12) this.send({ type: "task.removed", taskId, disposition });
+  }
+
   private dispatchTaskRecord(record: TaskRecord): void {
     const latestType = record.events.at(-1)?.type;
     const notificationMetadataOnly = latestType === "notification.announced"
       || latestType === "notification.acknowledged";
     if (!notificationMetadataOnly) {
       this.send(projectTaskLifecycle(record));
+      const snapshot = projectTaskSnapshot(record);
+      this.deps.layaShadow?.noteUx(this.id, "task_triage", {
+        taskId: snapshot.taskId, state: snapshot.state, title: snapshot.title,
+        summary: snapshot.progress?.message ?? snapshot.result?.summary ?? snapshot.error?.message ?? "",
+        attention: snapshot.attention ? JSON.stringify(snapshot.attention) : "",
+      });
     }
     const notification = projectTaskNotification(record)
       ?? projectSupersededTaskNotification(record);
@@ -3316,6 +3357,7 @@ export class LiveGatewaySession {
     this.unsubscribeTasks?.();
     this.unsubscribeTasks = undefined;
     this.pendingTaskRecords.clear();
+    this.pendingTaskRemovals.clear();
     this.speechGate?.reset();
     this.speechGate = undefined;
     this.heldInputs = [];
@@ -3461,8 +3503,30 @@ export class LiveGatewaySession {
     };
   }
 
+  /** Archive a named task after checking any unresolved external handoff. */
+  private async archiveNamedTask(taskId: string) {
+    const supervisor = this.deps.taskSupervisor;
+    const task = await supervisor.get(this.ownerId!, taskId);
+    if (task?.status !== "delegated") return supervisor.archiveTask!(this.ownerId!, taskId);
+
+    const monitor = this.deps.externalMonitor;
+    if (!monitor || !this.sessionKey) throw new Error("Cannot verify the delegated agent; the task remains in the inbox.");
+    const watches = (await monitor.listWatches(this.sessionKey))
+      .filter((watch) => watch.linkedTaskId === taskId && watch.status === "watching");
+    if (watches.length !== 1 || watches[0]!.lastObserved?.state !== "missing") {
+      throw new Error("The delegated task has no single confirmed missing agent; it remains in the inbox.");
+    }
+    const watch = watches[0]!;
+    const discovered = await monitor.discover(watch.host);
+    if (discovered.some((agent) => agent.agentSessionValue === watch.agentSessionValue)) {
+      throw new Error("The delegated agent is active; stop it before archiving the task.");
+    }
+    await monitor.stopWatch(this.sessionKey, watch.watchId, "Archived after the owner requested cleanup of a missing agent.");
+    return supervisor.archiveTask!(this.ownerId!, taskId, { verifiedMissingExternal: true });
+  }
+
   /**
-   * Archive an explicit list of finished tasks in one tool call with one
+   * Archive an explicit list of eligible tasks in one tool call with one
    * receipt. Each task is archived on its own so one ineligible task (still
    * running, already gone) never blocks the rest.
    */
@@ -3472,7 +3536,7 @@ export class LiveGatewaySession {
     for (const taskId of taskIds) {
       try {
         const task = await this.runTaskOperation(
-          () => this.deps.taskSupervisor.archiveTask!(this.ownerId!, taskId),
+          () => this.archiveNamedTask(taskId),
           "Unable to archive that background task safely.",
         );
         archived.push(task.taskId);

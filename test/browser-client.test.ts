@@ -27,7 +27,7 @@ describe("PcmNoiseSuppressor", () => {
 });
 
 describe("HermesLiveClient", () => {
-  it("negotiates protocol v7 and sends the exact task command envelopes", async () => {
+  it("negotiates the current protocol and sends the exact task command envelopes", async () => {
     const client = createClient();
     const connection = client.connect();
     const socket = await nextSocket();
@@ -36,13 +36,13 @@ describe("HermesLiveClient", () => {
     expect(socket.sent[0]).toEqual({
       type: "session.start",
       id: "req_1",
-      protocolVersion: 11,
+      protocolVersion: 12,
       profileId: "demo",
       conversation: { mode: "new" },
     });
     socket.message(readyMessage("live_1"));
 
-    await expect(connection).resolves.toMatchObject({ sessionId: "live_1", protocolVersion: 11 });
+    await expect(connection).resolves.toMatchObject({ sessionId: "live_1", protocolVersion: 12 });
     expect(client.connected).toBe(true);
     expect(client.getSnapshot()).toMatchObject({
       connection: "ready",
@@ -78,7 +78,7 @@ describe("HermesLiveClient", () => {
     socket.open();
     expect(socket.sent[0]).toMatchObject({
       type: "session.start",
-      protocolVersion: 11,
+      protocolVersion: 12,
       conversation: { mode: "resume", sessionId: "saved_chat" },
     });
     socket.message({
@@ -242,6 +242,33 @@ describe("HermesLiveClient", () => {
       sequence: 2,
       currentSequence: 3,
     });
+  });
+
+  it("withdraws archived tasks and notifications without a page reload", async () => {
+    const { client, socket } = await connectedClient("live_archive_ui");
+    const changed = vi.fn();
+    client.on("tasks.changed", changed);
+    socket.message({ type: "task.snapshot", reason: "initial", tasks: [
+      taskSnapshot("task_archived", "completed", 3, { finishedAt: 300 }),
+      taskSnapshot("task_kept", "running", 2, { startedAt: 200 }),
+    ], truncated: false });
+    socket.message(taskNotification("task_archived", "notice_archive", 3, false));
+    await flushMessages();
+    expect(client.getSnapshot().unreadNotifications).toHaveLength(1);
+
+    socket.message({ type: "task.removed", taskId: "task_archived", disposition: "archived" });
+    await flushMessages();
+    expect(client.tasks.map((task) => task.taskId)).toEqual(["task_kept"]);
+    expect(client.getSnapshot().unreadNotifications).toHaveLength(0);
+    expect(changed).toHaveBeenCalled();
+
+    // A list reply already in flight cannot resurrect a withdrawn task.
+    const requestId = client.listTasks();
+    socket.message({ type: "task.snapshot", reason: "list", requestId, tasks: [
+      taskSnapshot("task_archived", "completed", 3, { finishedAt: 300 }),
+    ], truncated: false });
+    await flushMessages();
+    expect(client.tasks.map((task) => task.taskId)).toEqual(["task_kept"]);
   });
 
   it("treats an unknown outcome as terminal UI history, not stoppable active work", async () => {
@@ -1007,7 +1034,7 @@ describe("HermesLiveClient", () => {
     const connection = client.connect();
     const socket = await nextSocket();
     socket.open();
-    socket.message({ type: "session.ready", protocolVersion: 11 });
+    socket.message({ type: "session.ready", protocolVersion: 12 });
 
     await expect(connection).rejects.toThrow(/requires sessionId/);
     expect(socket.closeCalls.at(-1)).toMatchObject({ code: 4000, reason: "invalid server message" });
@@ -1246,7 +1273,7 @@ describe("HermesLiveClient", () => {
     socket.open();
     socket.message({ ...readyMessage("legacy"), protocolVersion: 2 });
 
-    await expect(connection).rejects.toThrow(/protocol version 2.*protocol v11.*upgrade/i);
+    await expect(connection).rejects.toThrow(/protocol version 2.*protocol v12.*upgrade/i);
     expect(socket.closeCalls.at(-1)).toMatchObject({ code: 4000, reason: "invalid server message" });
   });
 });
@@ -1916,7 +1943,7 @@ function createClient(overrides: Record<string, unknown> = {}): HermesLiveClient
 function readyMessage(sessionId: string) {
   return {
     type: "session.ready",
-    protocolVersion: 11,
+    protocolVersion: 12,
     sessionId,
     model: "mock-live",
     hermes: {},

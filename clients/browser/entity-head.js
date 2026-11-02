@@ -518,7 +518,7 @@ export class AgentHead {
     // plus expression tilt and an error stutter.
     const targetRX = -gazeY * 0.16 - e.concern * 0.04 + mouth.energy * 0.015 * Math.sin(time * 3.1);
     const targetRY = -gazeX * 0.30;
-    const targetRZ = e.tiltZ * 0.22
+    const targetRZ = e.tiltZ * 0.55
       + (visual.errorIntensity > 0.4 ? 0.018 * Math.sin(time * 41.0) * visual.errorIntensity : 0);
     const kh = 1 - Math.exp(-5.5 * dt);
     this.rotX += (targetRX - this.rotX) * kh;
@@ -745,13 +745,13 @@ export class AgentHead {
 
     // --- Mouth ------------------------------------------------------
     const segments = 14;
-    const width = 0.205 * (1 + mouth.wide * 0.42 - mouth.round * 0.5);
+    const width = 0.205 * (1 + mouth.wide * 0.42 + e.smile * 0.22 - mouth.round * 0.5);
     for (let k = 0; k < segments; k++) {
       const t0 = k / segments, t1 = (k + 1) / segments;
       for (const t of [t0, t1]) {
         const s = t * 2 - 1;
         const bell = Math.cos(s * Math.PI * 0.5) ** 1.2;
-        const cornerLift = mouth.wide * 0.035 * Math.abs(s) - e.concern * 0.03 * Math.abs(s);
+        const cornerLift = (mouth.wide * 0.035 + e.smile * 0.09 - e.concern * 0.08) * Math.abs(s);
         // Upper lip line.
         surfacePoint(q, Math.asin(clamp(s * width, -0.99, 0.99)) * 1.0, -0.47 + cornerLift * 0.6 + mouth.round * 0.012 * bell, 0.85);
         q[2] += mouth.round * 0.055 * bell + mouth.narrow * 0.045 * bell - mouth.wide * 0.012;

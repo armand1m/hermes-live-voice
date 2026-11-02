@@ -160,7 +160,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   {
     name: "archive_background_task",
     description:
-      "Clear finished background tasks out of the inbox. Only completed, failed, or cancelled tasks are eligible; queued or running work is never touched. Archiving moves the task to the private archive file and it disappears from lists; it stays recoverable offline by an operator. Preserve unread results on the first bulk sweep. If the user repeats archive all after hearing that unread results were skipped, use include_unread.",
+      "Clear background tasks out of the inbox. Named tasks may include an unknown task with a confirmed missing Hermes run or a delegated task whose external agent is freshly verified missing. Queued and running work is never touched. Archiving moves the task to the private archive file and it disappears from lists; it stays recoverable offline by an operator. Bulk sweeps include only finished tasks and preserve unread results on the first sweep. If the user repeats archive all after hearing that unread results were skipped, use include_unread.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
@@ -172,7 +172,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
           minItems: 1,
           maxItems: 100,
           description:
-            "Archive several specific finished tasks in one call. Use this (or all_finished) whenever more than one task is involved; never call the tool once per task.",
+            "Archive several specific tasks in one call, including confirmed missing work. Use this (or all_finished) whenever more than one task is involved; never call the tool once per task.",
         },
         all_finished: {
           type: "boolean",
@@ -362,7 +362,7 @@ const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
   get_background_task: "Get one task's exact status or retained result.",
   follow_up_background_task: "Start new durable work from one finished task.",
   stop_background_task: "Request cancellation of one exact task.",
-  archive_background_task: "Archive finished tasks in one call. Use all_finished for archive all; include_unread only if the user repeats that request after hearing unread results were skipped. Use task_ids for named tasks.",
+  archive_background_task: "Archive named finished or confirmed missing tasks in one call. Use all_finished for archive all; include_unread only if the user repeats that request after hearing unread results were skipped. Use task_ids for named tasks.",
   pause_voice_input: "Pause microphone input without stopping tasks or disconnecting.",
   set_client_audio: "Resume or pause the mic, or change interface sound effects, on explicit request.",
   watch_external_agent: "Watch one external herdr agent by host and pane; observation only.",

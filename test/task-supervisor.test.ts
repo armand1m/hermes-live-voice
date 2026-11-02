@@ -1544,6 +1544,8 @@ describe("TaskSupervisor", () => {
     const supervisor = new TaskSupervisor({ store, hermes });
     await supervisor.initialize();
     const ownerId = supervisor.registerOwner("alice", "session-a");
+    const removals: Array<{ taskId: string; disposition: string }> = [];
+    supervisor.subscribe(ownerId, () => undefined, (taskId, disposition) => removals.push({ taskId, disposition }));
 
     const archived = await supervisor.submit({ ownerIdentity: "alice", sessionKey: "session-a", input: "Summarize the logs" });
     await waitFor(() => hermes.startCalls.length === 1);
@@ -1557,6 +1559,7 @@ describe("TaskSupervisor", () => {
       status: "completed",
     });
     await expect(supervisor.get(ownerId, archived.taskId)).resolves.toBeUndefined();
+    expect(removals).toContainEqual({ taskId: archived.taskId, disposition: "archived" });
     await expect(supervisor.listUnreadNotifications(ownerId)).resolves.toEqual([]);
 
     const deleted = await supervisor.submit({ ownerIdentity: "alice", sessionKey: "session-a", input: "Draft the memo" });
@@ -1569,6 +1572,7 @@ describe("TaskSupervisor", () => {
       status: "completed",
     });
     await expect(supervisor.get(ownerId, deleted.taskId)).resolves.toBeUndefined();
+    expect(removals).toContainEqual({ taskId: deleted.taskId, disposition: "deleted" });
 
     const running = await supervisor.submit({ ownerIdentity: "alice", sessionKey: "session-a", input: "Long work" });
     await waitFor(() => hermes.startCalls.length === 3);
@@ -1582,12 +1586,41 @@ describe("TaskSupervisor", () => {
     await supervisor.close();
   });
 
+  it("archives confirmed missing work while refusing unverified unknown and delegated tasks", async () => {
+    const store = new MemoryTaskStore();
+    const makeRunning = (input: string) => {
+      const created = createTaskRecord({ ownerIdentity: "alice", input, now: 1 });
+      const dispatching = transitionTask(created, "dispatching", { now: 2 });
+      return transitionTask(dispatching, "running", { now: 3, runId: `run_${input.replaceAll(" ", "_")}` });
+    };
+    const confirmed = transitionTask(makeRunning("confirmed"), "unknown", {
+      now: 4, summary: "Hermes no longer recognizes this run.", upstreamRunMissing: true,
+    });
+    const unverified = transitionTask(makeRunning("unverified"), "unknown", { now: 4 });
+    const delegated = transitionTask(makeRunning("delegated"), "delegated", { now: 4 });
+    await Promise.all([store.put(confirmed), store.put(unverified), store.put(delegated)]);
+    const supervisor = new TaskSupervisor({ store, hermes: new HermesHarness() });
+    await supervisor.initialize();
+    const ownerId = hashTaskOwnerId("alice");
+
+    await expect(supervisor.archiveTask(ownerId, confirmed.taskId)).resolves.toMatchObject({ status: "unknown" });
+    await expect(supervisor.archiveTask(ownerId, unverified.taskId)).rejects.toThrow(/Only finished tasks/);
+    await expect(supervisor.archiveTask(ownerId, delegated.taskId)).rejects.toThrow(/Only finished tasks/);
+    await expect(supervisor.archiveTask(ownerId, delegated.taskId, { verifiedMissingExternal: true }))
+      .resolves.toMatchObject({ status: "delegated" });
+    expect(await supervisor.get(ownerId, confirmed.taskId)).toBeUndefined();
+    expect(await supervisor.get(ownerId, delegated.taskId)).toBeUndefined();
+    await supervisor.close();
+  });
+
   it("sweeps finished owner tasks while keeping unread notifications and running work", async () => {
     const store = new MemoryTaskStore();
     const hermes = new HermesHarness();
     const supervisor = new TaskSupervisor({ store, hermes });
     await supervisor.initialize();
     const ownerId = supervisor.registerOwner("alice", "session-a");
+    const removed: string[] = [];
+    supervisor.subscribe(ownerId, () => undefined, (taskId) => removed.push(taskId));
 
     const read = await supervisor.submit({ ownerIdentity: "alice", sessionKey: "session-a", input: "First check" });
     await waitFor(() => hermes.startCalls.length === 1);
@@ -1611,6 +1644,7 @@ describe("TaskSupervisor", () => {
       taskIds: [read.taskId],
       skippedUnread: 1,
     });
+    expect(removed).toEqual([read.taskId]);
     await expect(supervisor.list(ownerId)).resolves.toMatchObject([
       { taskId: running.taskId, status: "running" },
       { taskId: unread.taskId, status: "completed" },
@@ -1709,10 +1743,10 @@ class MemoryTaskStore implements TaskStorePort {
     return { deleted: 0, taskIds: [] };
   }
 
-  async archive(taskId: string): Promise<TaskRecord | undefined> {
+  async archive(taskId: string, options: { allowInconsistent?: boolean } = {}): Promise<TaskRecord | undefined> {
     const record = this.records.get(taskId);
     if (!record) return undefined;
-    if (!isTaskTerminal(record.status)) {
+    if (!isTaskTerminal(record.status) && !options.allowInconsistent) {
       throw Object.assign(
         new Error(`Only terminal tasks can be archived: ${taskId} is ${record.status}.`),
         { name: "TaskStoreConflictError" },

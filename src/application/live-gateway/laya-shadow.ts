@@ -3,6 +3,7 @@ import { appendFile, mkdir, rename, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AppConfig } from "../../config.js";
 import type { Logger } from "../../logger.js";
+import { LayaUxShadowRecorder, type LayaUxKind } from "./laya-ux-shadow.js";
 import { FRUSTRATION_LEVELS, MOOD_WORDS, parseLayaMood, type LayaMood } from "./laya-mood.js";
 
 // LAYA System-1 shadow client (docs/laya-system1.md): logs per-turn routing
@@ -12,7 +13,7 @@ import { FRUSTRATION_LEVELS, MOOD_WORDS, parseLayaMood, type LayaMood } from "./
 // or speech path. Every failure (sidecar down, timeout, malformed response)
 // degrades to an "unknown" row in the log, never a thrown error.
 
-/** Hard state budget for the utterance. LAYA reads a 512-token window. */
+/** Hard state budget for the utterance. The typed-decisions checkpoint reads 1024 tokens. */
 export const LAYA_STATE_BUDGET_CHARS = 1_400;
 /** Rotate the shadow log once it grows past this. */
 export const LAYA_SHADOW_LOG_MAX_BYTES = 10 * 1024 * 1024;
@@ -49,6 +50,10 @@ export const LAYA_MOOD_QUESTIONS = {
     type: "choice",
     instructions: "Which word best describes how the user feels in `utterance`?",
     criteria: { ...MOOD_WORDS },
+  },
+  archive_request: {
+    type: "noul",
+    instructions: "Does `utterance` explicitly ask to archive or clear existing tasks from the assistant's inbox?",
   },
 } as const;
 
@@ -157,6 +162,10 @@ export class LayaShadowLog {
     this.logger = options.logger;
   }
 
+  sibling(name: string): LayaShadowLog {
+    return new LayaShadowLog({ filePath: join(dirname(this.filePath), name), maxBytes: this.maxBytes, logger: this.logger });
+  }
+
   append(line: string): Promise<void> {
     // Serialize so concurrent turns never interleave partial lines.
     this.writeChain = this.writeChain.then(() => this.writeOne(line)).catch(() => undefined);
@@ -195,6 +204,7 @@ export interface LayaShadowRecorderOptions {
   logger?: Logger;
   fetch?: typeof fetch;
   now?: () => number;
+  uxLog?: LayaShadowLog;
 }
 
 /**
@@ -207,6 +217,7 @@ export class LayaShadowRecorder {
   private readonly options: LayaShadowRecorderOptions;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly ux?: LayaUxShadowRecorder;
   private readonly pending = new Map<string, PendingRow>();
   private readonly answerCache = new Map<string, { answers: Record<string, unknown>; latencyMs: number; at: number }>();
 
@@ -214,6 +225,9 @@ export class LayaShadowRecorder {
     this.options = options;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.now = options.now ?? Date.now;
+    if (options.uxLog) this.ux = new LayaUxShadowRecorder({
+      ask: (state, questions) => this.ask(state, questions), log: options.uxLog, now: this.now,
+    });
   }
 
   /**
@@ -280,6 +294,13 @@ export class LayaShadowRecorder {
         row.timeout = timedOut;
       }
     })();
+  }
+
+  noteUx(sessionId: string, kind: LayaUxKind, input: Record<string, unknown>): void {
+    // Existing mood and intent requests finish before this session's UX experiment.
+    this.ux?.note(sessionId, kind, input, Promise.allSettled(
+      [...this.pending.values()].map((pending) => pending.settleFetch ?? Promise.resolve()),
+    ));
   }
 
   /** One sidecar call with its own deadline; rejects with LayaTimeoutError on abort. */
@@ -380,6 +401,7 @@ export function layaShadowRecorderFromConfig(
     baseUrl: laya.baseUrl,
     timeoutMs: laya.timeoutMs,
     log,
+    uxLog: log.sibling("ux.jsonl"),
     logger,
   });
 }

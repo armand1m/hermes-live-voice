@@ -1588,7 +1588,8 @@ describe("live gateway WebSocket", () => {
     await seedTaskState(config, finished);
     const provider = new RecordingLiveAdapter();
     const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
-    await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+    const client = await readyClient(server.url, { protocolVersion: 12, expectedSnapshotReason: "reconnect" });
+    const secondTab = await readyClient(server.url, { protocolVersion: 12, expectedSnapshotReason: "reconnect" });
 
     provider.emit({
       type: "tool_call",
@@ -1607,6 +1608,12 @@ describe("live gateway WebSocket", () => {
         spoken_response: "Done — 3 tasks archived. One task couldn't be archived; it may still be running or already gone.",
       },
     });
+    await expect(client.messages.wait("task.removed", (message) => message.taskId === finished[2]!.taskId))
+      .resolves.toMatchObject({ disposition: "archived" });
+    await expect(secondTab.messages.wait("task.removed", (message) => message.taskId === finished[2]!.taskId))
+      .resolves.toMatchObject({ disposition: "archived" });
+    expect(client.messages.observed.filter((message) => message.type === "task.removed")
+      .map((message) => message.taskId)).toEqual(finished.map((task) => task.taskId));
 
     provider.emit({
       type: "tool_call",
@@ -1615,6 +1622,55 @@ describe("live gateway WebSocket", () => {
     await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "archive_mixed")).resolves.toMatchObject({
       response: { ok: false },
     });
+  });
+
+  it("archives named confirmed-missing Hermes and delegated work after verifying the agent is gone", async () => {
+    const config = testConfig({ externalWork: { enabled: true, progressAnnouncements: false } });
+    const now = Date.now() - 10_000;
+    const running = (input: string, runId: string) => transitionTask(
+      transitionTask(createTaskRecord({ ownerIdentity: defaultSessionKey, input, now }), "dispatching", { now: now + 1 }),
+      "running", { now: now + 2, runId },
+    );
+    const missingRun = transitionTask(running("Lost Hermes run", "run_lost_hermes"), "unknown", {
+      now: now + 3, upstreamRunMissing: true,
+    });
+    const delegated = transitionTask(running("Lost external agent", "run_lost_agent"), "delegated", { now: now + 3 });
+    await seedTaskState(config, [missingRun, delegated]);
+
+    let agentPresent = true;
+    const agents: ExternalAgentPort = {
+      async listAgents() {
+        return agentPresent ? [{
+          host: "exodia", harness: "herdr", agentSessionValue: "4432988d-611f-437a-8b3a-9937984a86e2",
+          paneId: "w4:p1", status: "working", revision: 1, stateChangeSeq: 1, cwd: "/repo",
+        }] : [];
+      },
+      async readRecentOutput() { return "Working"; },
+    };
+    const watchStore = new FileAgentWatchStore({ directory: dirname(config.tasks.stateFile) });
+    const monitor = new ExternalAgentMonitor({ store: watchStore, agents, pollIntervalMs: 40 });
+    const watch = await monitor.registerWatch({
+      ownerIdentity: defaultSessionKey, host: "exodia", harness: "herdr",
+      agentSessionValue: "4432988d-611f-437a-8b3a-9937984a86e2", paneId: "w4:p1",
+      objective: "Fix the render", acceptanceCriteria: [], linkedTaskId: delegated.taskId,
+    });
+    agentPresent = false;
+    await monitor.initialize();
+    await waitUntil(async () => (await watchStore.load(watch.watchId))?.lastObserved?.state === "missing");
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider, externalMonitor: monitor });
+    await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+
+    provider.emit({ type: "tool_call", call: {
+      id: "archive_missing", name: "archive_background_task",
+      args: { task_ids: [missingRun.taskId, delegated.taskId] },
+    } });
+    const receipt = await provider.latest.toolResponses.wait((entry) => entry.call.id === "archive_missing");
+    expect(receipt.response).toMatchObject({ ok: true, archived: 2 });
+    expect((await watchStore.load(watch.watchId))?.status).toBe("stopped");
+    const archive = JSON.parse(readFileSync(join(dirname(config.tasks.stateFile), "tasks-v1.archive.json"), "utf8"));
+    expect(archive.tasks.map((task: TaskRecord) => task.taskId)).toEqual(expect.arrayContaining([missingRun.taskId, delegated.taskId]));
+    await monitor.close();
   });
 
   it("claims completion speech once across sessions and broadcasts acknowledgement to every client", async () => {
@@ -3539,7 +3595,7 @@ async function readyClient(
   options: {
     profileId?: string;
     userLabel?: string;
-    protocolVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11;
+    protocolVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
     expectedSnapshotReason?: "initial" | "reconnect";
   } = {},
 ): Promise<{

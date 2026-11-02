@@ -8,12 +8,9 @@ evidence. Read-only; stdlib only (runs with system python3).
 Reads ~/.hermes/hermes-live/laya-shadow/turns.jsonl (one row per turn, schema
 in docs/laya-system1.md) and prints:
 
-  - agreement matrix: LAYA route choice vs the brain's actual tool route
-  - coverage + accuracy at confidence thresholds {0.70,0.80,0.85,0.90,0.95}
-  - ECE per question bucket before/after a Platt (2-parameter) refit fitted
-    on the logged (confidence, correct) pairs
-  - read-only precision at P>=0.95 on turns that started tasks (needs
-    --labels for ground truth; the log alone cannot prove read-only-ness)
+  - per-intent AUC against brain tool calls for schema-2 turns
+  - legacy route agreement, calibration and read-only precision only when
+    the old route question is present
   - p50/p95 layaLatencyMs (fresh calls only; cached rows excluded)
 
 Brain route derivation from brain.toolCalls (first call wins):
@@ -255,6 +252,7 @@ def latency_summary(rows: list[dict]) -> dict:
 # Schema-2 rows (per-intent nouls + mood over {"utterance": ...}): which brain
 # tool calls count as each intent having been acted on.
 INTENT_TOOLS = {
+    "archive_request": {"archive_background_task"},
     "new_work": {"start_background_task", "follow_up_background_task", "watch_external_agent"},
     "task_status": {"list_background_tasks", "get_background_task", "stop_background_task",
                     "archive_background_task", "resolve_delegated_task", "list_external_watches"},
@@ -326,32 +324,33 @@ def main() -> int:
 
     print(f"LAYA shadow report — {args.log}")
     print(f"  rows: {len(rows)} (joined with brain outcome: {len(joined)}; malformed skipped: {skipped})")
-    print(f"\nRoute agreement (LAYA choice vs brain route): {overall:.1%}"
-          + (f"  [{unmapped} turns with unmapped client-control tools excluded]" if unmapped else ""))
-    print("  laya\\brain          " + "  ".join(f"{choice[:18]:>18}" for choice in ROUTE_CHOICES))
-    for laya in ROUTE_CHOICES:
-        cells = [str(matrix.get((laya, brain), 0)) for brain in ROUTE_CHOICES]
-        print(f"  {laya[:18]:>18}" + "".join(f"{cell:>20}" for cell in cells))
-    print("\nCoverage / accuracy by confidence threshold (route):")
-    for entry in report["coverage_accuracy"]:
-        covered = entry["covered"]
-        coverage = f"{entry['coverage']:.1%}" if entry["coverage"] is not None else "—"
-        accuracy = f"{entry['accuracy']:.1%}" if entry["accuracy"] is not None else "—"
-        print(f"  conf >= {entry['threshold']:.2f}: coverage {coverage:>5} ({covered} turns), accuracy {accuracy}")
-    print("\nCalibration (ECE before/after Platt refit on logged confidence):")
-    for entry in report["calibration"]:
-        if "ece_before" in entry:
-            line = (f"  {entry['question']:<14} n={entry['n']:<4} ECE {entry['ece_before']:.3f} -> "
-                    f"{entry['ece_after']:.3f}  (platt a={entry['platt_a']:.2f} b={entry['platt_b']:.2f})")
+    if any(route_answer(row) for row in rows):
+        print(f"\nRoute agreement (LAYA choice vs brain route): {overall:.1%}"
+              + (f"  [{unmapped} turns with unmapped client-control tools excluded]" if unmapped else ""))
+        print("  laya\\brain          " + "  ".join(f"{choice[:18]:>18}" for choice in ROUTE_CHOICES))
+        for laya in ROUTE_CHOICES:
+            cells = [str(matrix.get((laya, brain), 0)) for brain in ROUTE_CHOICES]
+            print(f"  {laya[:18]:>18}" + "".join(f"{cell:>20}" for cell in cells))
+        print("\nCoverage / accuracy by confidence threshold (route):")
+        for entry in report["coverage_accuracy"]:
+            covered = entry["covered"]
+            coverage = f"{entry['coverage']:.1%}" if entry["coverage"] is not None else "—"
+            accuracy = f"{entry['accuracy']:.1%}" if entry["accuracy"] is not None else "—"
+            print(f"  conf >= {entry['threshold']:.2f}: coverage {coverage:>5} ({covered} turns), accuracy {accuracy}")
+        print("\nCalibration (ECE before/after Platt refit on logged confidence):")
+        for entry in report["calibration"]:
+            if "ece_before" in entry:
+                line = (f"  {entry['question']:<14} n={entry['n']:<4} ECE {entry['ece_before']:.3f} -> "
+                        f"{entry['ece_after']:.3f}  (platt a={entry['platt_a']:.2f} b={entry['platt_b']:.2f})")
+            else:
+                line = f"  {entry['question']:<14} n={entry['n']:<4} {entry.get('note', '')}"
+            print(line + (f"   [{entry['note']}]" if "ece_before" in entry and "note" in entry else ""))
+        precision = report["read_only_precision"]
+        print(f"\nRead-only precision at P>=0.95 (turns that started tasks): flagged {precision['flagged_p095_started_task']}")
+        if "precision" in precision:
+            print(f"  precision {precision['precision']:.1%} over {precision['labeled']} labeled turns")
         else:
-            line = f"  {entry['question']:<14} n={entry['n']:<4} {entry.get('note', '')}"
-        print(line + (f"   [{entry['note']}]" if "ece_before" in entry and "note" in entry else ""))
-    precision = report["read_only_precision"]
-    print(f"\nRead-only precision at P>=0.95 (turns that started tasks): flagged {precision['flagged_p095_started_task']}")
-    if "precision" in precision:
-        print(f"  precision {precision['precision']:.1%} over {precision['labeled']} labeled turns")
-    else:
-        print(f"  {precision.get('note', '')}")
+            print(f"  {precision.get('note', '')}")
     latency = report["latency"]
     if latency["n"]:
         print(f"\nLatency (fresh /decide calls): p50 {latency['p50_ms']:.0f} ms  p95 {latency['p95_ms']:.0f} ms  "
@@ -366,8 +365,8 @@ def main() -> int:
     if v2["moods"]:
         print("  moods: " + ", ".join(f"{mood} {count}" for mood, count in sorted(v2["moods"].items(), key=lambda item: -item[1])))
         print("  frustration levels (0 calm .. 3 very): " + ", ".join(f"{level}: {count}" for level, count in sorted(v2["frustration_levels"].items())))
-    print("\nGo/no-go (plan §5): route agreement >= 90% at conf >= 0.85 covering >= 50% of turns, "
-          "read-only precision >= 98% at P >= 0.95, ECE <= 0.10 after refit.")
+    if v2["rows"]:
+        print("\nIntent AUC uses brain tools as a proxy; review labeled turns before active routing.")
 
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -98,6 +98,7 @@ export class TerminalGatewaySession {
   private assistantTranscript = "";
   private responseHadAudio = false;
   private readonly tasks = new Map<string, PublicTaskSnapshot>();
+  private readonly removedTaskIds = new Set<string>();
   private readonly taskLifecycleSequences = new Map<string, number>();
   private readonly taskLifecycleRevisions = new Map<string, TerminalLifecycleRevision>();
   private readonly taskNotifications = new Map<string, TerminalNotificationRevision>();
@@ -351,6 +352,16 @@ export class TerminalGatewaySession {
       case "task.snapshot":
         this.handleTaskSnapshot(message);
         return;
+      case "task.removed":
+        this.tasks.delete(message.taskId);
+        this.taskLifecycleSequences.delete(message.taskId);
+        this.taskLifecycleRevisions.delete(message.taskId);
+        this.taskNotifications.delete(message.taskId);
+        this.taskOrder = this.taskOrder.filter((id) => id !== message.taskId);
+        if (this.lastTaskId === message.taskId) this.lastTaskId = this.taskOrder[0];
+        this.removedTaskIds.add(message.taskId);
+        this.line(`[Hermes ${message.taskId}] ${message.disposition}.`);
+        return;
       case "task.notification":
         this.handleTaskNotification(message);
         return;
@@ -423,6 +434,7 @@ export class TerminalGatewaySession {
   }
 
   private applyTaskLifecycle(message: TaskLifecycleEvent): boolean {
+    if (this.removedTaskIds.has(message.taskId)) return false;
     const requestId = "requestId" in message ? message.requestId : undefined;
     const pending = requestId
       ? this.pendingRequests.get(requestId)
@@ -645,6 +657,7 @@ export class TerminalGatewaySession {
   }
 
   private upsertTaskSnapshot(task: PublicTaskSnapshot): void {
+    if (this.removedTaskIds.has(task.taskId)) return;
     const existing = this.tasks.get(task.taskId);
     const lifecycleSequence = this.taskLifecycleSequences.get(task.taskId) ?? 0;
     if (task.sequence < lifecycleSequence) return;
@@ -669,6 +682,7 @@ export class TerminalGatewaySession {
   }
 
   private handleTaskNotification(message: Extract<ServerMessage, { type: "task.notification" }>): void {
+    if (this.removedTaskIds.has(message.taskId)) return;
     const pending = message.requestId ? this.pendingRequests.get(message.requestId) : undefined;
     if (message.requestId) {
       if (!pending || pending.kind !== "ack") {

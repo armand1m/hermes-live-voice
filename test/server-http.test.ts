@@ -327,8 +327,8 @@ describe("HTTP server", () => {
     });
     await expect(fetch(`${server.url}/v1/capabilities`).then((res) => res.json())).resolves.toMatchObject({
       object: "hermes_live.capabilities",
-      protocolVersion: 11,
-      supportedProtocolVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11],
+      protocolVersion: 12,
+      supportedProtocolVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
       realtime: {
         provider: "openai",
         model: "gpt-realtime-2",

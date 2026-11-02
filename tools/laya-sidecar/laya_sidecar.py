@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hermes Live Voice LAYA System-1 sidecar (docs/laya-system1.md).
 
-Serves the convaiinnovations/laya checkpoint (laya 0.3.5) over plain HTTP so
+Serves the convaiinnovations/laya-typed-decisions checkpoint over plain HTTP so
 the voice gateway can classify turns without a Python runtime in-process.
 Shadow-mode Phase 1: answers are logged by the gateway and never gate
 behavior.
@@ -50,7 +50,7 @@ from fastapi import FastAPI, HTTPException  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 import uvicorn  # noqa: E402
 
-MODEL_ID = "convaiinnovations/laya"
+MODEL_ID = "convaiinnovations/laya-typed-decisions"
 DEFAULT_PORT = 8767
 DEFAULT_THREADS = 6
 MAX_QUESTIONS = 4
@@ -145,7 +145,7 @@ def decide(request: DecideRequest) -> DecideResponse:
         raise HTTPException(
             status_code=400,
             detail=f"state exceeds {MAX_STATE_CHARS} chars (the gateway state builder budgets ~1400; "
-                   "long states truncate LAYA's 512-token window and destroy the decision)",
+                   "long states can truncate LAYA's 1024-token window and destroy the decision)",
         )
     sidecar.validate(request.questions)
     started = time.perf_counter()

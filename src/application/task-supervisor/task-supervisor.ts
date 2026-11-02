@@ -4,6 +4,7 @@ import type {
   SubmitBackgroundTaskInput,
   TaskNotificationAnnouncementClaim,
   TaskRecordListener,
+  TaskRemovalListener,
   TaskSupervisorPort,
 } from "../live-gateway/ports/task-supervisor.port.js";
 import type {
@@ -147,6 +148,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
   private readonly ownerSessionKeys = new Map<string, string>();
   private readonly notificationAnnouncementClaims = new Map<string, { ownerId: string; claimantId: string }>();
   private readonly subscribers = new Map<string, Set<TaskRecordListener>>();
+  private readonly removalSubscribers = new Map<string, Set<TaskRemovalListener>>();
   private readonly timers = new Map<string, unknown>();
   private readonly retryAttempts = new Map<string, number>();
   private readonly retryNotBefore = new Map<string, number>();
@@ -222,6 +224,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
     this.watching.clear();
     this.pendingActivity.clear();
     this.subscribers.clear();
+    this.removalSubscribers.clear();
     this.ownerSessionKeys.clear();
     this.notificationAnnouncementClaims.clear();
     await this.initializePromise?.catch(() => undefined);
@@ -523,7 +526,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
     });
   }
 
-  async archiveTask(ownerId: string, taskId: string): Promise<TaskRecord> {
+  async archiveTask(ownerId: string, taskId: string, options: { verifiedMissingExternal?: boolean } = {}): Promise<TaskRecord> {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
     const parsedTaskId = TaskIdSchema.parse(taskId);
@@ -531,9 +534,14 @@ export class TaskSupervisor implements TaskSupervisorPort {
       this.requireArchiveSupport();
       const current = await this.store.load(parsedTaskId);
       if (!current || current.ownerId !== parsedOwnerId) throw new TaskNotFoundError(parsedTaskId);
-      assertTaskCleanupEligible(current);
-      const archived = await this.store.archive!(parsedTaskId);
+      const confirmedMissingRun = current.status === "unknown" && current.upstreamRunMissingAt !== undefined;
+      const verifiedMissingExternal = current.status === "delegated" && options.verifiedMissingExternal === true;
+      if (!confirmedMissingRun && !verifiedMissingExternal) assertTaskCleanupEligible(current);
+      const archived = await this.store.archive!(parsedTaskId, {
+        allowInconsistent: confirmedMissingRun || verifiedMissingExternal,
+      });
       if (!archived) throw new TaskNotFoundError(parsedTaskId);
+      this.publishRemoval(parsedOwnerId, parsedTaskId, "archived");
       return cloneTask(archived);
     });
   }
@@ -544,6 +552,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
     return this.serialized(async () => {
       this.requireArchiveSupport();
       const result = await this.store.archiveTerminal!({ ownerId: parsedOwnerId, includeUnread });
+      for (const taskId of result.taskIds) this.publishRemoval(parsedOwnerId, taskId, "archived");
       return {
         archived: result.archived,
         taskIds: result.taskIds,
@@ -563,6 +572,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
       assertTaskCleanupEligible(current);
       const deleted = await this.store.delete(parsedTaskId);
       if (!deleted) throw new TaskNotFoundError(parsedTaskId);
+      this.publishRemoval(parsedOwnerId, parsedTaskId, "deleted");
       return cloneTask(current);
     });
   }
@@ -660,17 +670,25 @@ export class TaskSupervisor implements TaskSupervisorPort {
     if (failure) throw failure;
   }
 
-  subscribe(ownerId: string, listener: TaskRecordListener): () => void {
+  subscribe(ownerId: string, listener: TaskRecordListener, onRemoved?: TaskRemovalListener): () => void {
     this.assertOpen();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
     if (typeof listener !== "function") throw new Error("Task subscriber must be a function.");
     const listeners = this.subscribers.get(parsedOwnerId) ?? new Set<TaskRecordListener>();
     listeners.add(listener);
     this.subscribers.set(parsedOwnerId, listeners);
+    if (onRemoved) {
+      const removalListeners = this.removalSubscribers.get(parsedOwnerId) ?? new Set<TaskRemovalListener>();
+      removalListeners.add(onRemoved);
+      this.removalSubscribers.set(parsedOwnerId, removalListeners);
+    }
     return () => {
       const current = this.subscribers.get(parsedOwnerId);
       current?.delete(listener);
       if (current?.size === 0) this.subscribers.delete(parsedOwnerId);
+      const removals = this.removalSubscribers.get(parsedOwnerId);
+      if (onRemoved) removals?.delete(onRemoved);
+      if (removals?.size === 0) this.removalSubscribers.delete(parsedOwnerId);
     };
   }
 
@@ -1574,6 +1592,13 @@ export class TaskSupervisor implements TaskSupervisorPort {
       } catch (error) {
         this.reportError(error);
       }
+    }
+  }
+
+  private publishRemoval(ownerId: string, taskId: string, disposition: "archived" | "deleted"): void {
+    if (this.closed) return;
+    for (const listener of [...(this.removalSubscribers.get(ownerId) ?? [])]) {
+      try { listener(taskId, disposition); } catch (error) { this.reportError(error); }
     }
   }
 

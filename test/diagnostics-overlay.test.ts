@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // Browser-only module intentionally ships as plain ESM JavaScript.
 // @ts-expect-error No declaration file is emitted for browser assets.
-import { RollingNumbers, computeVerdict, createDiagnosticsOverlay } from "../clients/browser/diagnostics.js";
+import { RollingNumbers, computeVerdict, createDiagnosticsOverlay, sessionUserMood } from "../clients/browser/diagnostics.js";
+
+describe("sessionUserMood", () => {
+  it("uses only the current browser session's LAYA reading", () => {
+    const metrics = { userMoodSessionId: "live_a", userMood: { mood: "frustrated" } };
+    expect(sessionUserMood(metrics, "live_a", "live_a")).toEqual(metrics.userMood);
+    expect(sessionUserMood(metrics, "live_a", "live_b")).toBeNull();
+    expect(sessionUserMood(metrics, "live_b", "live_b")).toBeNull();
+    expect(sessionUserMood(metrics, undefined, undefined)).toBeNull();
+  });
+});
 
 describe("RollingNumbers", () => {
   it("reports percentiles over a fixed window without growing", () => {

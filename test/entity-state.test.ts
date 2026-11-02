@@ -123,6 +123,64 @@ describe("AgentStateController", () => {
     const bare = new AgentStateController();
     expect(() => bare.pulseExpression("satisfied", 2.4)).not.toThrow();
   });
+
+  it("maps the turn lifecycle onto distinct facial poses", () => {
+    const controller = new AgentStateController();
+    controller.connectionState("ready");
+    controller.responseStarted();
+    advance(controller, 3.5);
+    expect(controller.expressionName).toBe("hyperfocused");
+    expect(controller.readout().expressionName).toBe("hyperfocused");
+
+    controller.responseCompleted();
+    controller.taskWaitingChanged(true);
+    controller.update(1 / 60, frame);
+    expect(controller.expressionName).toBe("motivated");
+    controller.taskWaitingChanged(false);
+    controller.time = 91;
+    controller.update(1 / 60, frame);
+    expect(controller.expressionName).toBe("sleepy");
+  });
+
+  it("keeps a sustained thinking expression through response activity", () => {
+    const controller = new AgentStateController();
+    controller.connectionState("ready");
+    controller.responseStarted();
+    advance(controller, 0.8);
+    controller.responseActivity();
+    advance(controller, 0.8);
+    expect(controller.expressionName).toBe("hyperfocused");
+    controller.responseActivity();
+    advance(controller, 0.2);
+    expect(controller.expressionName).toBe("hyperfocused");
+  });
+
+  it("uses fresh LAYA user tone as an empathetic reply cue without claiming it as assistant mood", () => {
+    const controller = new AgentStateController();
+    controller.connectionState("ready");
+    controller.observeUserMood({ mood: "frustrated", ageMs: 1_000 });
+    controller.ttsStarted();
+    controller.update(1 / 60, { speakingNow: true, micActive: true });
+    expect(controller.expressionName).toBe("concerned");
+    controller.debug.active = true;
+    controller.debug.expression = "excited";
+    controller.update(1 / 60, { speakingNow: true, micActive: true });
+    expect(controller.expressionName).toBe("excited");
+
+    controller.debug.active = false;
+    controller.observeUserMood({ mood: "happy", ageMs: 200_000 });
+    controller.time = 181;
+    controller.ttsStarted();
+    controller.update(1 / 60, { speakingNow: true, micActive: true });
+    expect(controller.expressionName).toBe("speaking");
+
+    controller.observeUserMood({ mood: "curious", frustration: 2.1, ageMs: 0 });
+    controller.update(1 / 60, { speakingNow: true, micActive: true });
+    expect(controller.expressionName).toBe("concerned");
+    controller.observeUserMood(null);
+    controller.update(1 / 60, { speakingNow: true, micActive: true });
+    expect(controller.expressionName).toBe("speaking");
+  });
 });
 
 function advanceSpring(spring: any, seconds = 1, dt = 1 / 60): void {

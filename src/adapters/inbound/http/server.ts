@@ -827,11 +827,18 @@ async function handleHttp(
     const silenceWait: StagePercentiles = { p50Ms: null, p95Ms: null };
     let gateStops = 0;
     let gateResumes = 0;
-    // LAYA's read of the user's most recent message, across live sessions.
+    // A browser can request its own session's reading. The default remains
+    // the latest reading across sessions for existing metrics consumers.
+    const moodSessionId = url.searchParams.get("sessionId");
     let userMood: ReturnType<LiveGatewaySession["layaMoodSnapshot"]>;
+    let userMoodSessionId: string | null = null;
     for (const session of options.sessions) {
       const mood = session.layaMoodSnapshot();
-      if (mood && (!userMood || mood.at > userMood.at)) userMood = mood;
+      if (mood && (!moodSessionId || session.metricsSessionId() === moodSessionId)
+        && (!userMood || mood.at > userMood.at)) {
+        userMood = mood;
+        userMoodSessionId = session.metricsSessionId();
+      }
       const audio = session.audioDeliveryMetrics();
       if (audio.lastOutputMsAgo !== null) {
         lastAudioOutputMsAgo = lastAudioOutputMsAgo === null
@@ -889,6 +896,7 @@ async function handleHttp(
       gateStops,
       gateResumes,
       userMood: userMood ?? null,
+      userMoodSessionId,
       voiceStackCpuPct: processMetrics.voiceStackCpuPct,
       voiceStackPid: processMetrics.voiceStackPid,
       eventLagMs: processMetrics.eventLagMs,

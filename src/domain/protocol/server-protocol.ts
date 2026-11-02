@@ -248,7 +248,7 @@ const TaskEventBase = {
 const SessionReadyMessageSchema = z
   .object({
     type: z.literal("session.ready"),
-    protocolVersion: z.union([z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8), z.literal(9), z.literal(10), z.literal(11)]),
+    protocolVersion: z.union([z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8), z.literal(9), z.literal(10), z.literal(11), z.literal(12)]),
     requestId: RequestIdSchema.optional(),
     sessionId: PublicIdSchema,
     model: z.string().min(1).max(PUBLIC_MODEL_MAX_CHARS),
@@ -393,6 +393,13 @@ const TaskSnapshotMessageSchema = z
     }
   });
 
+/** Protocol v12: a durable archive or deletion withdrew a task from the inbox. */
+const TaskRemovedMessageSchema = z.object({
+  type: z.literal("task.removed"),
+  taskId: TaskIdSchema,
+  disposition: z.enum(["archived", "deleted"]),
+}).strict();
+
 const TaskAcceptedMessageSchema = z
   .object({
     type: z.literal("task.accepted"),
@@ -498,6 +505,7 @@ export const ServerMessageSchema = z.union([
   DeferredPendingMessageSchema,
   DeferredDeliveredMessageSchema,
   TaskSnapshotMessageSchema,
+  TaskRemovedMessageSchema,
   TaskAcceptedMessageSchema,
   TaskStartedMessageSchema,
   TaskProgressMessageSchema,
@@ -513,7 +521,7 @@ export const ServerMessageSchema = z.union([
 export type ServerMessage = z.infer<typeof ServerMessageSchema>;
 export type SessionReadyMessage = Extract<ServerMessage, { type: "session.ready" }>;
 export type TaskSnapshotMessage = Extract<ServerMessage, { type: "task.snapshot" }>;
-export type TaskLifecycleMessage = Extract<ServerMessage, { type: `task.${string}` }>;
+export type TaskLifecycleMessage = Exclude<Extract<ServerMessage, { type: `task.${string}` }>, { type: "task.removed" }>;
 
 // HermesRunEvent remains an internal upstream-adapter type. Raw run events are
 // deliberately not members of the public protocol-v6 ServerMessage union.

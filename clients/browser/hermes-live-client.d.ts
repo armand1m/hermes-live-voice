@@ -7,7 +7,7 @@ export type HermesLiveClientState =
   | "closed"
   | "failed";
 
-export const HERMES_LIVE_PROTOCOL_VERSION: 10;
+export const HERMES_LIVE_PROTOCOL_VERSION: 12;
 
 export type HermesLiveConversationSelection =
   | { mode: "new"; title?: string }
@@ -170,6 +170,7 @@ export type HermesLiveKnownServerMessage =
   | { type: "deferred.pending"; pendingId: string; kind: "conversation" | "recall" }
   | { type: "deferred.delivered"; pendingId: string }
   | { type: "task.snapshot"; reason: "initial" | "reconnect" | "list" | "get"; requestId?: string; tasks: HermesLiveTask[]; truncated: boolean }
+  | { type: "task.removed"; taskId: string; disposition: "archived" | "deleted" }
   | (HermesLiveTaskEventBase & {
       type: "task.accepted";
       requestId?: string;
@@ -256,6 +257,7 @@ export interface HermesLiveClientEventMap {
   "response.cancelled": Extract<HermesLiveKnownServerMessage, { type: "response.cancelled" }>;
   "response.failed": Extract<HermesLiveKnownServerMessage, { type: "response.failed" }>;
   "task.snapshot": Extract<HermesLiveKnownServerMessage, { type: "task.snapshot" }>;
+  "task.removed": Extract<HermesLiveKnownServerMessage, { type: "task.removed" }>;
   "task.accepted": Extract<HermesLiveKnownServerMessage, { type: "task.accepted" }>;
   "task.started": Extract<HermesLiveKnownServerMessage, { type: "task.started" }>;
   "task.progress": Extract<HermesLiveKnownServerMessage, { type: "task.progress" }>;
