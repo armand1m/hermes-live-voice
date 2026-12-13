@@ -271,7 +271,10 @@ export function recordWatchHostFailure(value: AgentWatchRecord, input: { error: 
   const record = AgentWatchRecordSchema.parse(value);
   if (record.status !== "watching") return record;
   const now = Math.max(record.updatedAt, parseWatchTimestamp(input.now ?? Date.now(), "Watch failure timestamp"));
-  const failures = record.monitoring.consecutiveFailures + 1;
+  // Saturate at the schema maximum: an unbounded counter would overflow zod's max(1000) on the
+  // next parse and crash the whole gateway (13k+ restart loop on 2026-12-13 when a watched herdr
+  // host stayed down). Once degraded, the exact count carries no information.
+  const failures = Math.min(record.monitoring.consecutiveFailures + 1, 1_000);
   const wasDegraded = record.monitoring.consecutiveFailures >= 3;
   const nowDegraded = failures >= 3;
   const next: AgentWatchRecord = {

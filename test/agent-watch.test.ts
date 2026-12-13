@@ -98,6 +98,23 @@ describe("agent watch domain", () => {
     expect(watch.lastObserved?.state).toBe("working");
   });
 
+  it("saturates the failure counter at the schema max instead of crashing the gateway", () => {
+    // Regression (2026-12-13): a host that stayed down for 13k+ polls pushed the counter past
+    // zod's max(1000); the next recordWatchHostFailure threw and crash-looped the whole gateway.
+    let watch = createAgentWatchRecord({ ...WATCH_INPUT, now: 100 });
+    watch = recordWatchObservation(watch, {
+      now: 110,
+      observation: { state: "working", agentStatus: "working", at: 110 },
+    });
+    for (let i = 0; i < 1_050; i += 1) {
+      expect(() => {
+        watch = recordWatchHostFailure(watch, { error: "herdr: agent list failed", now: 120 + i });
+      }).not.toThrow();
+    }
+    expect(watch.monitoring.consecutiveFailures).toBe(1_000);
+    expect(watch.lastObserved?.state).toBe("offline");
+  });
+
   it("marks pane reuse as a mismatch instead of silently following different work", () => {
     let watch = createAgentWatchRecord({ ...WATCH_INPUT, now: 100 });
     watch = markWatchMismatched(watch, { expectedSessionValue: WATCH_INPUT.agentSessionValue, now: 150 });
